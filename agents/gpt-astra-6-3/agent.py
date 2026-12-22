@@ -1,9 +1,10 @@
-"""Relay runs the flag as a group and sends the nearest players to intercept."""
+"""Astra runs the flag as a group and sends the nearest players to intercept."""
 
 import math
 
 from arena import Context, FlagStatus, HookState, Input, PickupType, State, Tile, Weapon
 from relay_motion import HORIZON, Motion
+from mobility import Mobility
 
 WEAPONS = {
     PickupType.SHOTGUN: Weapon.SHOTGUN,
@@ -86,14 +87,21 @@ def dodge(me, shots):
 
 
 class Agent:
-    def __init__(self, context: Context):
+    def __init__(self, context: Context, weights=None):
         self.context = context
         self.small_team = context.team_size <= 2
         self.map = context.map
         self.motion = Motion(self.map)
         self.tiles = self.map.tiles.tolist()
+        self.hazards = {x for row in self.tiles for x, tile in enumerate(row) if tile == Tile.DEATH}
+        self.mobility = Mobility(context, weights)
+        self.last_tick = -1
 
     def act(self, state: State) -> list[Input]:
+        if state.tick < self.last_tick:
+            for i in self.context.players:
+                self.mobility.reset(i)
+        self.last_tick = state.tick
         players = state.players
         self.motion.observe(players)
         allies = [players[i] for i in self.context.players if players[i].alive]
@@ -106,16 +114,37 @@ class Agent:
         for i in self.context.players:
             me = players[i]
             if not me.alive:
+                self.mobility.reset(i)
                 actions.append(Input())
                 continue
             goal = goals[i]
             # In large teams, keep half the players pushing through crowded lanes.
             slot = i % self.context.team_size
             rush = self.context.team_size >= 6 and slot < self.context.team_size // 2
-            if other.status == FlagStatus.AT_STAND and not rush:
-                goal = self.resupply(me, goal, pickups)
             carrying = i == other.carrier
-            actions.append(self.control(me, goal, enemies, shots, own.carrier, carrying, state.tick))
+            attacking = other.status == FlagStatus.AT_STAND and goal == pos(other)
+            escape = self.mobility.escape(me, enemies, carrying, state.tick)
+            high = self.mobility.high_route(me, enemies, pickups, state.tick, attacking)
+            if escape:
+                goal, dropping = escape
+            elif high:
+                goal = high
+            elif other.status == FlagStatus.AT_STAND:
+                via = None
+                if attacking and slot == 0:
+                    via = self.mobility.flank(me, enemies, goal, pickups, state.tick)
+                if via:
+                    goal = via
+                elif not rush:
+                    goal = self.resupply(me, goal, pickups)
+            action = self.control(me, goal, enemies, shots, own.carrier, carrying, state.tick)
+            if high:
+                action = self.mobility.climb_action(me, action, state.tick)
+            elif escape and dropping:
+                action.jump = action.hook = 0
+            elif not escape:
+                action = self.mobility.launch(me, goal, action, state.tick, carrying, enemies)
+            actions.append(action)
         return actions
 
     def assign(self, allies, enemies, own, other):
@@ -123,7 +152,7 @@ class Agent:
         # When a teammate takes the flag, sweep the route home ahead of them.
         carrying = other.status == FlagStatus.CARRIED
         if carrying:
-            ahead = self.map.waypoint(pos(other), home, 8)
+            ahead = self.map.waypoint(pos(other), home, round(self.mobility.params.escort_lead))
             goals = {p.id: home if p.id == other.carrier else ahead for p in allies}
         else:
             goals = {p.id: pos(other) for p in allies}
@@ -135,7 +164,7 @@ class Agent:
             target = pos(own)
             count = len(field) if carrying else (len(field) + 1) // 2
         else:
-            intruders = [p for p in enemies if self.map.distance(pos(p), home) < 26]
+            intruders = [p for p in enemies if self.map.distance(pos(p), home) < self.mobility.params.defense_radius]
             if not intruders:
                 return goals
             target = pos(min(intruders, key=lambda p: self.map.distance(pos(p), home)))
@@ -150,8 +179,8 @@ class Agent:
     def resupply(self, me, goal, pickups):
         here = pos(me)
         direct = self.map.distance(here, goal)
-        # Small teams have little cover for detours near the objective.
-        if direct <= (9 if self.small_team else 4):
+        # Finish the approach before detouring for another pickup.
+        if direct <= 9:
             return goal
         best, choice = 0, None
         for pickup in pickups:
@@ -162,9 +191,9 @@ class Agent:
             if kind == PickupType.HEALTH:
                 value = 20 if me.health < 10 else 0
             elif kind == PickupType.ARMOR:
-                value = 20 if me.armor < 10 else 0
+                value = self.mobility.params.armor_value if me.armor < 10 else 0
             elif kind in WEAPONS:
-                value = 14 if me.ammo[WEAPONS[kind]] < 2 else 0
+                value = self.mobility.params.weapon_value if me.ammo[WEAPONS[kind]] < 2 else 0
             elif kind == PickupType.NINJA:
                 value = 8
             else:
@@ -185,7 +214,7 @@ class Agent:
     def choose_target(self, here, enemies, thief):
         # Prefer finishing a wounded opponent or stopping the flag thief.
         # With more teammates in range, focus fire on wounded targets sooner.
-        health_weight = 18 if self.small_team else 27
+        health_weight = 18 if self.small_team else self.mobility.params.health_weight
         best, target = math.inf, None
         for enemy in enemies:
             distance = math.dist(here, pos(enemy))
@@ -204,6 +233,14 @@ class Agent:
         steering = dx if me.grounded else dx - me.vx * 2
         action = Input(direction=(steering > 0) - (steering < 0), aim_x=fx, aim_y=fy)
         climbing = dy < -18 or (fy < -55 and dy < 15)
+        # A fast tee can overshoot the next landing. Catch it before a death pit.
+        col = int((me.x + 5 * me.vx) // 32)
+        if col in self.hazards and me.vy >= 2 and not climbing:
+            row = max(0, int(me.y // 32))
+            if any(line[col] == Tile.DEATH for line in self.tiles[row:row + 9]):
+                climbing = True
+                dx = max(-38, min(38, dx))
+                fy = -200
         if climbing and (me.grounded or (not me.air_jump_used and me.vy > -2)):
             action.jump = tick % 2
 
