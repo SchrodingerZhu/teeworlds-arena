@@ -29,6 +29,7 @@ To join a live match from a different computer, start DDNet with `DDNet 'connect
 | --- | --- |
 | `opus-5-6` | Learned with self-play |
 | `gpt-astra-6-3` | Written rules for team play, with learned shot prediction |
+| `gemini-neon` | Written rules for team play, with tuned settings |
 | `scripted` | Written by hand, with one defender |
 | `template` | Smallest example. Copy it to start |
 
