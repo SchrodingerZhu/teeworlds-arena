@@ -1,14 +1,14 @@
-# Train the ppo agent
+# Train the opus-5-6 agent
 
-The `ppo` agent learns with multi-agent proximal policy optimization (MAPPO) and self-play.
+The `opus-5-6` agent learns with multi-agent proximal policy optimization (MAPPO) and self-play.
 
 ## Run
 
 ```sh
 nix develop .#train
 python -m arena.train --minutes 90
-cp runs/train/policy.npz agents/ppo/
-python -m arena.cli match ppo scripted
+cp runs/train/policy.npz agents/opus-5-6/
+python -m arena.cli match opus-5-6 scripted
 ```
 
 The Nix shell uses the CPU. To use an NVIDIA GPU, install PyTorch with CUDA in a virtual environment, and set `ARENA_LIBRARY`, `ARENA_DATA`, and `PYTHONPATH` as in `flake.nix`.

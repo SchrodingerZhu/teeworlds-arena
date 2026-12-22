@@ -1,4 +1,4 @@
-"""Trains the ppo agent with multi-agent PPO and self-play. See docs/training.md."""
+"""Trains the opus-5-6 agent with multi-agent PPO and self-play. See docs/training.md."""
 
 import argparse
 import ctypes

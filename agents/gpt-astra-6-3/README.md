@@ -4,8 +4,8 @@ Relay combines a team policy with a small neural network for predicting where to
 Run it from the repository root.
 
 ```sh
-nix run . -- match relay scripted --map ctf1,ctf3 --games 2
-nix develop --command python -m pytest -q tests agents/relay
+nix run . -- match gpt-astra-6-3 scripted --map ctf1,ctf3 --games 2
+nix develop --command python -m pytest -q tests agents/gpt-astra-6-3
 ```
 
 ## Team play
@@ -35,7 +35,7 @@ work=$(mktemp -d)
 mkdir "$work/first"
 git show 2933f12:agents/relay/agent.py > "$work/first/agent.py"
 nix develop --command env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
-  python agents/relay/train.py "$work/first" --output "$work/motion.npz"
+  python agents/gpt-astra-6-3/train.py "$work/first" --output "$work/motion.npz"
 ```
 
 The trainer samples one future time per living player per tick. It uses 676,462

@@ -98,8 +98,8 @@ Points are `(x, y)` tuples.
 
 ```sh
 nix run . -- match my-agent scripted --map ctf1,ctf3 --games 4
-nix run . -- tournament ppo scripted my-agent
-nix run . -- live my-agent ppo --watch
+nix run . -- tournament opus-5-6 scripted my-agent
+nix run . -- live my-agent opus-5-6 --watch
 ```
 
 `agents/scripted` is a complete example with paths, the hook, aim, and roles. For your own training loop, use `arena.match.Match`.

@@ -1,4 +1,4 @@
-"""Run with python -m pytest agents/relay."""
+"""Run with python -m pytest agents/gpt-astra-6-3."""
 
 from contextlib import closing
 from pathlib import Path
