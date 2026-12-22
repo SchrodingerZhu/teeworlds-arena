@@ -1,6 +1,6 @@
 // Observation and action coding of the learned policy. Both sides see the map
 // mirrored so that their own flag stand is always on the left.
-#include "map.h"
+#include "policy.h"
 
 #include <algorithm>
 #include <cmath>
@@ -21,7 +21,14 @@ const int GOAL_SIZE = 7;
 const int OTHER_SIZE = 12 + ARENA_NUM_WEAPONS;
 const int SHOT_SIZE = 6;
 const int GRID_SIZE = (GRID_RADIUS_X * 2 + 1) * (GRID_RADIUS_Y * 2 + 1);
-const int OBSERVATION_SIZE = SELF_SIZE + NUM_GOALS * GOAL_SIZE + (MAX_MATES + MAX_ENEMIES) * OTHER_SIZE + MAX_SHOTS * SHOT_SIZE + GRID_SIZE;
+const int ROUTE_SIZE = 8;
+const int ROUTES_SIZE = 2 + ArenaMap::NUM_DETOURS * ROUTE_SIZE;
+// A coarse view of the wider area. Each cell covers several tiles.
+const int AREA_CELL = 5;
+const int AREA_RADIUS_X = 7;
+const int AREA_RADIUS_Y = 5;
+const int AREA_SIZE = (AREA_RADIUS_X * 2 + 1) * (AREA_RADIUS_Y * 2 + 1);
+const int OBSERVATION_SIZE = SELF_SIZE + NUM_GOALS * GOAL_SIZE + (MAX_MATES + MAX_ENEMIES) * OTHER_SIZE + MAX_SHOTS * SHOT_SIZE + GRID_SIZE + ROUTES_SIZE + AREA_SIZE;
 
 const int VIEW_PLAYERS = 4; // of each team
 const int VIEW_PLAYER_SIZE = 14 + ARENA_NUM_WEAPONS * 2;
@@ -35,10 +42,11 @@ enum
 	HEAD_HOOK,
 	HEAD_FIRE,
 	HEAD_WEAPON,
-	HEAD_AIM, // fixed angles, then the nearest enemies
+	HEAD_AIM, // fixed angles, then the nearest enemies, then the boost
 	NUM_HEADS
 };
-const int HEAD_SIZES[NUM_HEADS] = {3, 2, 2, 2, 6, NUM_ANGLES + MAX_ENEMIES};
+const int HEAD_SIZES[NUM_HEADS] = {3, 2, 2, 2, 6, NUM_ANGLES + MAX_ENEMIES + 1};
+const int AIM_BOOST = NUM_ANGLES + MAX_ENEMIES;
 
 float Clip(float v, float Limit) { return std::clamp(v, -Limit, Limit); }
 
@@ -106,6 +114,64 @@ void AimAt(const ArenaPlayer &Me, const ArenaPlayer &Target, float *pX, float *p
 	}
 }
 
+bool Carries(const ArenaState *pState, const ArenaPlayer &Me)
+{
+	const ArenaFlag &Flag = pState->flags[Me.team ^ 1];
+	return Flag.status == ARENA_FLAG_CARRIED && Flag.carrier == Me.id;
+}
+
+// Aims at the near surface from which an explosion pushes the player along its path.
+void AimBoost(ArenaMap *pMap, const ArenaState *pState, const ArenaPlayer &Me, float *pX, float *pY)
+{
+	const int Rays = 32;
+	const float REACH = 100.0f;
+	float hx, hy;
+	PolicyHeading(pMap, *pState, Me.id, &hx, &hy);
+	*pX = -hx;
+	*pY = -hy;
+	float Best = 0;
+	for(int i = 0; i < Rays; i++)
+	{
+		float dx = std::cos(i * 2 * PI / Rays), dy = std::sin(i * 2 * PI / Rays);
+		float Push = -(dx * hx + dy * hy);
+		for(float r = 24; r <= REACH && Push > Best; r += 8)
+			if(pMap->Solid(Me.x + dx * r, Me.y + dy * r))
+			{
+				// The push gets weaker with the distance.
+				float Score = Push * (1 - r / (2 * REACH));
+				if(Score > Best)
+				{
+					Best = Score;
+					*pX = dx;
+					*pY = dy;
+				}
+				break;
+			}
+	}
+}
+
+}
+
+void PolicyHeading(ArenaMap *pMap, const ArenaState &State, int Player, float *pX, float *pY)
+{
+	const ArenaPlayer &Me = State.players[Player];
+	const ArenaFlag &Own = State.flags[Me.team], &Enemy = State.flags[Me.team ^ 1];
+	float x = Enemy.x, y = Enemy.y;
+	if(Carries(&State, Me))
+	{
+		x = Own.stand_x;
+		y = Own.stand_y;
+	}
+	else if(Enemy.status == ARENA_FLAG_CARRIED)
+	{
+		x = Own.x;
+		y = Own.y;
+	}
+	float wx, wy;
+	pMap->Waypoint(Me.x, Me.y, x, y, 4, &wx, &wy);
+	float Length = std::max(std::hypot(wx - Me.x, wy - Me.y), 1.0f);
+	*pX = (wx - Me.x) / Length;
+	*pY = (wy - Me.y) / Length;
 }
 
 int arena_policy_observation_size() { return OBSERVATION_SIZE; }
@@ -250,6 +316,64 @@ void arena_policy_observe(ArenaMap *map, const ArenaState *state, int player, fl
 	for(int y = -GRID_RADIUS_Y; y <= GRID_RADIUS_Y; y++)
 		for(int x = -GRID_RADIUS_X; x <= GRID_RADIUS_X; x++)
 			w.Put(TILE_VALUES[map->Tile(cx + (Side < 0 ? -x : x), cy + y)]);
+
+	// Routes to the own stand for a carrier, to the enemy flag for the others.
+	const bool Carrier = Carries(state, Me);
+	const float gx = Carrier ? OwnFlag.stand_x : EnemyFlag.stand_x, gy = Carrier ? OwnFlag.stand_y : EnemyFlag.stand_y;
+	const float Direct = map->Distance(Me.x, Me.y, gx, gy);
+	int NumEnemies = SortByDistance(state, Me, true, apOthers);
+	// How much sooner the player gets to a place than any enemy.
+	auto Lead = [&](float x, float y) {
+		float Soonest = 200.0f;
+		for(int i = 0; i < NumEnemies; i++)
+			Soonest = std::min(Soonest, map->Distance(apOthers[i]->x, apOthers[i]->y, x, y));
+		return Clip((Soonest - map->Distance(Me.x, Me.y, x, y)) / 50.0f, 2.0f);
+	};
+	// How far the nearest enemy is from a place.
+	auto Room = [&](float x, float y) {
+		float Nearest = 1200.0f;
+		for(int i = 0; i < NumEnemies; i++)
+			Nearest = std::min(Nearest, std::hypot(apOthers[i]->x - x, apOthers[i]->y - y));
+		return Nearest / 600.0f;
+	};
+	float ax, ay, bx, by;
+	map->Waypoint(Me.x, Me.y, gx, gy, 9, &bx, &by);
+	w.Put(Lead(gx, gy));
+	w.Put(Room(bx, by));
+	for(int Detour : map->Detours(OwnFlag.stand_x, OwnFlag.stand_y, EnemyFlag.stand_x, EnemyFlag.stand_y))
+	{
+		float x = Detour < 0 ? 0 : map->CenterX(Detour), y = Detour < 0 ? 0 : map->CenterY(Detour);
+		// A detour that the player has passed leads back.
+		if(Detour < 0 || map->Distance(x, y, gx, gy) > Direct - 3)
+		{
+			w.Zero(ROUTE_SIZE);
+			continue;
+		}
+		map->Waypoint(Me.x, Me.y, x, y, 3, &ax, &ay);
+		map->Waypoint(Me.x, Me.y, x, y, 9, &bx, &by);
+		w.Put(1.0f);
+		w.Put(std::min((map->Distance(Me.x, Me.y, x, y) + map->Distance(x, y, gx, gy) - Direct) / 50.0f, 3.0f));
+		w.Put(Clip((ax - Me.x) * Side / 100.0f, 2.0f));
+		w.Put(Clip((ay - Me.y) / 100.0f, 2.0f));
+		w.Put(Clip((bx - Me.x) * Side / 300.0f, 2.0f));
+		w.Put(Clip((by - Me.y) / 300.0f, 2.0f));
+		w.Put(Lead(x, y));
+		w.Put(Room(bx, by));
+	}
+
+	const int Half = AREA_CELL / 2;
+	for(int y = -AREA_RADIUS_Y; y <= AREA_RADIUS_Y; y++)
+		for(int x = -AREA_RADIUS_X; x <= AREA_RADIUS_X; x++)
+		{
+			float Sum = 0;
+			for(int dy = -Half; dy <= Half; dy++)
+				for(int dx = -Half; dx <= Half; dx++)
+				{
+					int Column = x * AREA_CELL + dx;
+					Sum += TILE_VALUES[map->Tile(cx + (Side < 0 ? -Column : Column), cy + y * AREA_CELL + dy)];
+				}
+			w.Put(Sum / (AREA_CELL * AREA_CELL));
+		}
 }
 
 void arena_policy_team_view(ArenaMap *map, const ArenaState *state, int player, float *out)
@@ -324,6 +448,11 @@ void arena_policy_decode(ArenaMap *map, const ArenaState *state, int player, con
 	input->weapon = action[HEAD_WEAPON];
 
 	int Aim = action[HEAD_AIM];
+	if(Aim == AIM_BOOST)
+	{
+		AimBoost(map, state, Me, &input->aim_x, &input->aim_y);
+		return;
+	}
 	if(Aim >= NUM_ANGLES)
 	{
 		const ArenaPlayer *apEnemies[ARENA_MAX_PLAYERS];

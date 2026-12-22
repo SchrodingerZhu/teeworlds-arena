@@ -152,12 +152,14 @@ diff -ru a/src/game/server/entities/character.cpp b/src/game/server/entities/cha
  	int ModeSpecial = GameServer()->m_pController->OnCharacterDeath(this, (Killer < 0) ? 0 : GameServer()->m_apPlayers[Killer], Weapon);
  
  	char aBuf[256];
-@@ -757,6 +760,11 @@
+@@ -757,6 +760,13 @@
  		m_Health -= Dmg;
  	}
  
 +	int DamageDone = OldHealth-max(m_Health, 0) + OldArmor-m_Armor;
 +	m_pPlayer->m_Stats.m_DamageTaken += DamageDone;
++	if(From == m_pPlayer->GetCID())
++		m_pPlayer->m_Stats.m_SelfDamage += DamageDone;
 +	if(From >= 0 && From != m_pPlayer->GetCID() && GameServer()->m_apPlayers[From])
 +		GameServer()->m_apPlayers[From]->m_Stats.m_DamageDealt += DamageDone;
 +
@@ -285,7 +287,7 @@ diff -ru a/src/game/server/player.h b/src/game/server/player.h
  
  public:
  	CPlayer(CGameContext *pGameServer, int ClientID, bool Dummy, bool AsSpec = false);
-@@ -95,6 +96,18 @@
+@@ -95,6 +96,19 @@
  
  	int m_InactivityTickCounter;
  
@@ -296,6 +298,7 @@ diff -ru a/src/game/server/player.h b/src/game/server/player.h
 +		int m_Deaths;
 +		int m_DamageDealt;
 +		int m_DamageTaken;
++		int m_SelfDamage; // also part of m_DamageTaken
 +		int m_FlagGrabs;
 +		int m_FlagReturns;
 +		int m_FlagCaptures;

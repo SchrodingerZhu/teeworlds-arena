@@ -182,6 +182,57 @@ bool ArenaMap::Waypoint(float x0, float y0, float x1, float y1, int Steps, float
 	return true;
 }
 
+const std::array<int, ArenaMap::NUM_DETOURS> &ArenaMap::Detours(float x0, float y0, float x1, float y1)
+{
+	std::call_once(m_DetoursOnce, [&] {
+		m_aDetours.fill(-1);
+		int From = NearestFree(x0, y0), To = NearestFree(x1, y1);
+		if(From < 0 || To < 0)
+			return;
+		const uint16_t *pFrom = Field(From), *pTo = Field(To);
+		const float Direct = pTo[From];
+		const float MIN_GAIN = 4 * COST_PER_TILE, MAX_LENGTH = 1.8f * Direct, NEAR_STAND = 0.15f * Direct;
+
+		// Path cost from each tile to the nearest route found so far.
+		std::vector<uint16_t> aToRoutes(m_Tiles.size(), UNREACHABLE);
+		auto AddRoute = [&](int Start, int End) {
+			for(int i = Start;;)
+			{
+				const uint16_t *pField = Field(i);
+				for(size_t k = 0; k < aToRoutes.size(); k++)
+					aToRoutes[k] = std::min(aToRoutes[k], pField[k]);
+				float x, y;
+				if(i == End || !Waypoint(CenterX(i), CenterY(i), CenterX(End), CenterY(End), 6, &x, &y))
+					break;
+				i = NearestFree(x, y);
+			}
+		};
+		AddRoute(From, To);
+		for(int &Detour : m_aDetours)
+		{
+			float BestGain = MIN_GAIN;
+			for(size_t i = 0; i < m_Tiles.size(); i++)
+			{
+				if(pFrom[i] == UNREACHABLE || pTo[i] == UNREACHABLE || pFrom[i] < NEAR_STAND || pTo[i] < NEAR_STAND)
+					continue;
+				float Length = (float)pFrom[i] + pTo[i];
+				// In a dead end, the way in and out takes away the whole gain.
+				float Gain = aToRoutes[i] - (Length - Direct) / 2;
+				if(Length <= MAX_LENGTH && Gain > BestGain)
+				{
+					BestGain = Gain;
+					Detour = i;
+				}
+			}
+			if(Detour < 0)
+				break;
+			AddRoute(From, Detour);
+			AddRoute(Detour, To);
+		}
+	});
+	return m_aDetours;
+}
+
 bool ArenaMap::LineOfSight(float x0, float y0, float x1, float y1) const
 {
 	float Length = std::hypot(x1 - x0, y1 - y0);

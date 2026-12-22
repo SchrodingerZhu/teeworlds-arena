@@ -353,6 +353,12 @@ void CArenaAccess::ReadState(ArenaState *pState) const
 	pState->num_projectiles = n;
 }
 
+int CArenaAccess::SelfDamage(int Player) const
+{
+	CPlayer *pPlayer = m_pGame->m_apPlayers[ClientID(Player)];
+	return pPlayer ? pPlayer->m_Stats.m_SelfDamage : 0;
+}
+
 void CArenaAccess::Place(int Player, float x, float y, int Health, int Armor, int Weapon)
 {
 	CCharacter *pChr = m_pGame->GetPlayerChar(ClientID(Player));
