@@ -23,17 +23,20 @@ REWARDS = {
     "death": -0.1,
     "damage_dealt": 0.01,
     "damage_taken": -0.007,
-    "flag_grab": 0.5,
+    "flag_grab": 0.3,
     "flag_return": 0.5,
     "flag_capture": 1.0,
-    "team_capture": 4.0,
-    "enemy_capture": -4.0,
+    "team_capture": 5.0,
+    "enemy_capture": -5.0,
     "team_carry": 2.0,
     "enemy_carry": -2.0,
     "to_enemy_flag": 0.015,
     "to_own_flag": 0.015,
     "healing": 0.01,
+    "boost": 0.1,
 }
+# These rewards help to find a skill. They fade out during the run.
+TEMPORARY = {"boost"}
 SIGNALS = list(REWARDS)
 
 
@@ -50,7 +53,7 @@ class Envs:
         for i, size in enumerate(team_sizes):
             count = matches // len(team_sizes)
             handle = self.lib.arena_vector_create(
-                handles, len(maps), count, size, threads, seed + i, seconds * TICKS_PER_SECOND, FRAME_SKIP, 0.5
+                handles, len(maps), count, size, threads, seed + i, seconds * TICKS_PER_SECOND, FRAME_SKIP, 0.6
             )
             rows = slice(players, players + count * size * 2)
             self.parts.append((handle, rows, slice(first_match, first_match + count)))
@@ -144,6 +147,28 @@ def is_policy(name: str) -> bool:
     return name.startswith(("actor.", "head."))
 
 
+def fit(saved: dict, model: nn.Module) -> dict:
+    """Extends the weights of a smaller network with neutral values for new observations and actions."""
+    result = {}
+    old_size, view_size = saved["actor.0.weight"].shape[1], native.library().arena_policy_team_view_size()
+    for name, new in model.state_dict().items():
+        old = saved.get(name)
+        if old is None:
+            continue
+        if old.shape != new.shape:
+            wide = torch.zeros_like(new)
+            if name in ("actor.0.weight", "critic.0.weight"):
+                wide[:, :old_size] = old[:, :old_size]
+                if name == "critic.0.weight":
+                    wide[:, -view_size:] = old[:, -view_size:]
+            else:  # New aim choices are at the end. They start as unlikely as an average angle.
+                wide[: len(old)] = old
+                wide[len(old) :] = old[-len(old) + sum(head_sizes()[:-1]) :].mean(0)
+            old = wide
+        result[name] = old
+    return result
+
+
 def chosen(heads: list[torch.Tensor], actions: torch.Tensor) -> torch.Tensor:
     return sum(p.gather(-1, actions[:, i : i + 1]).squeeze(-1) for i, p in enumerate(heads))
 
@@ -163,11 +188,9 @@ def train(args) -> None:
     iteration = 0
     if args.resume:
         saved = torch.load(args.resume, map_location=device)
-        pool, iteration = saved["pool"], saved["iteration"]
-        if args.new_critic:
-            model.load_state_dict({k: v for k, v in saved["model"].items() if is_policy(k)}, strict=False)
-        else:
-            model.load_state_dict(saved["model"])
+        pool, iteration = [fit(state, model) for state in saved["pool"]], saved["iteration"]
+        model.load_state_dict(fit(saved["model"], model))
+        if not args.weights_only:
             optimizer.load_state_dict(saved["optimizer"])
     first_iteration = iteration
     mixed = torch.autocast(device.type, torch.bfloat16)
@@ -185,6 +208,7 @@ def train(args) -> None:
     actions = torch.zeros((steps, players, len(head_sizes())), dtype=torch.long, device=device)
     old_log_probs, values, rewards, alive, done = (torch.zeros((steps, players), device=device) for _ in range(5))
     weights = torch.tensor(list(REWARDS.values()), device=device)
+    temporary = torch.tensor([name in TEMPORARY for name in REWARDS], device=device)
     log = (args.out / "log.jsonl").open("a")
     start = time.monotonic()
     print(f"{players} players in {envs.matches} matches", flush=True)
@@ -193,6 +217,8 @@ def train(args) -> None:
         rate = args.learning_rate * max(0.05, 1 - elapsed / (args.minutes * 60))
         for group in optimizer.param_groups:
             group["lr"] = rate
+        fade = max(0.0, 1 - elapsed / (args.minutes * 60 * 0.7))
+        current_weights = torch.where(temporary, weights * fade, weights)
         if iteration % args.snapshot_every == 0:
             pool.append(model.policy_state())
             # Keep the newest versions and a sample of the old ones.
@@ -215,7 +241,7 @@ def train(args) -> None:
                     action[past_rows] = rival.act(x[past_rows])[0]
             actions[t], old_log_probs[t] = action, log_prob
             envs.step(action.cpu().numpy())
-            rewards[t] = torch.from_numpy(envs.signals).to(device) @ weights
+            rewards[t] = torch.from_numpy(envs.signals).to(device) @ current_weights
             done[t] = torch.from_numpy(envs.done[envs.match]).to(device)
             totals += envs.signals[~past].sum(0)
             past_captures += envs.signals[versus_past, SIGNALS.index("flag_capture")].sum()
@@ -260,8 +286,8 @@ def train(args) -> None:
                 entropy = (entropy * mask).sum() / count
                 value_loss = nn.functional.smooth_l1_loss(value, target)
                 loss = args.value_weight * value_loss
-                # A new critic learns alone at first, because its advice is still wrong.
-                if not (args.new_critic and iteration - first_iteration < 10):
+                # After a change, the critic learns alone at first, because its advice is still wrong.
+                if not (args.weights_only and iteration - first_iteration < 10):
                     loss = loss + policy_loss - args.entropy * entropy
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
@@ -290,6 +316,7 @@ def train(args) -> None:
             "grabs": round(float(totals[SIGNALS.index("flag_grab")]) / minutes / (2 - args.past_share), 3),
             "kills": round(float(totals[SIGNALS.index("kill")]) / minutes / (2 - args.past_share), 2),
             "deaths": round(float(totals[SIGNALS.index("death")]) / minutes / (2 - args.past_share), 2),
+            "boosts": round(float(totals[SIGNALS.index("boost")]) / minutes / (2 - args.past_share), 3),
             "captures_vs_past": round(float(past_captures) / minutes / max(args.past_share, 1e-6), 3),
         }
         log.write(json.dumps(record) + "\n")
@@ -315,10 +342,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--out", type=Path, default=Path("runs/train"))
     parser.add_argument("--resume", type=Path, help="checkpoint.pt of an earlier run")
-    parser.add_argument("--new-critic", action="store_true", help="take only the policy from --resume")
+    parser.add_argument("--weights-only", action="store_true", help="continue from --resume after a change of the network or rewards")
     parser.add_argument("--minutes", type=float, default=120)
-    parser.add_argument("--maps", default="ctf1,ctf3,ctf4,ctf5,ctf7")
-    parser.add_argument("--team-sizes", type=int, nargs="+", default=[2, 3, 4])
+    parser.add_argument("--maps", default="ctf1,ctf2,ctf3,ctf4,ctf5,ctf6,ctf7")
+    parser.add_argument("--team-sizes", type=int, nargs="+", default=[2, 3, 4, 5])
     parser.add_argument("--matches", type=int, default=1200)
     parser.add_argument("--match-seconds", type=int, default=120)
     parser.add_argument("--threads", type=int, default=os.cpu_count())
@@ -330,7 +357,7 @@ def main() -> None:
     parser.add_argument("--epochs", type=int, default=2)
     parser.add_argument("--batch", type=int, default=32768)
     parser.add_argument("--learning-rate", type=float, default=5e-4)
-    parser.add_argument("--discount", type=float, default=0.995)
+    parser.add_argument("--discount", type=float, default=0.998)
     parser.add_argument("--trace", type=float, default=0.95)
     parser.add_argument("--clip", type=float, default=0.2)
     parser.add_argument("--entropy", type=float, default=0.005)

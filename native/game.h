@@ -20,6 +20,7 @@ struct CArenaAccess
 	void ConnectPlayers();
 	void ApplyInputs(const ArenaInput *pInputs);
 	void ReadState(ArenaState *pState) const;
+	int SelfDamage(int Player) const;
 	int MatchTick() const;
 	bool AllAlive() const;
 	void RestartClock();
