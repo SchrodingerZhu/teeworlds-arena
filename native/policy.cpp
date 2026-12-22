@@ -23,6 +23,11 @@ const int SHOT_SIZE = 6;
 const int GRID_SIZE = (GRID_RADIUS_X * 2 + 1) * (GRID_RADIUS_Y * 2 + 1);
 const int OBSERVATION_SIZE = SELF_SIZE + NUM_GOALS * GOAL_SIZE + (MAX_MATES + MAX_ENEMIES) * OTHER_SIZE + MAX_SHOTS * SHOT_SIZE + GRID_SIZE;
 
+const int VIEW_PLAYERS = 4; // of each team
+const int VIEW_PLAYER_SIZE = 14 + ARENA_NUM_WEAPONS * 2;
+const int VIEW_FLAG_SIZE = 7;
+const int TEAM_VIEW_SIZE = VIEW_PLAYERS * 2 * VIEW_PLAYER_SIZE + 2 * VIEW_FLAG_SIZE + 3;
+
 enum
 {
 	HEAD_DIRECTION,
@@ -104,6 +109,7 @@ void AimAt(const ArenaPlayer &Me, const ArenaPlayer &Target, float *pX, float *p
 }
 
 int arena_policy_observation_size() { return OBSERVATION_SIZE; }
+int arena_policy_team_view_size() { return TEAM_VIEW_SIZE; }
 int arena_policy_num_heads() { return NUM_HEADS; }
 void arena_policy_head_sizes(int32_t *sizes) { std::copy(HEAD_SIZES, HEAD_SIZES + NUM_HEADS, sizes); }
 
@@ -244,6 +250,67 @@ void arena_policy_observe(ArenaMap *map, const ArenaState *state, int player, fl
 	for(int y = -GRID_RADIUS_Y; y <= GRID_RADIUS_Y; y++)
 		for(int x = -GRID_RADIUS_X; x <= GRID_RADIUS_X; x++)
 			w.Put(TILE_VALUES[map->Tile(cx + (Side < 0 ? -x : x), cy + y)]);
+}
+
+void arena_policy_team_view(ArenaMap *map, const ArenaState *state, int player, float *out)
+{
+	const int Team = state->players[player].team;
+	const int TeamSize = state->num_players / 2;
+	const float Side = Mirrored(state, Team) ? -1.0f : 1.0f;
+	const ArenaFlag &Own = state->flags[Team], &Enemy = state->flags[Team ^ 1];
+	const float CenterX = (Own.stand_x + Enemy.stand_x) / 2, CenterY = (Own.stand_y + Enemy.stand_y) / 2;
+	CWriter w(out);
+
+	auto Position = [&](float x, float y) {
+		w.Put((x - CenterX) * Side / 1500.0f);
+		w.Put((y - CenterY) / 1000.0f);
+	};
+	auto Path = [&](float x, float y, float gx, float gy) { w.Put(std::min(map->Distance(x, y, gx, gy) / 100.0f, 2.0f)); };
+
+	for(int Other = 0; Other < 2; Other++)
+	{
+		int First = (Other ? Team ^ 1 : Team) * TeamSize;
+		for(int i = 0; i < VIEW_PLAYERS; i++)
+		{
+			// The own team starts with `player`.
+			int Index = First + (Other ? i : (player % TeamSize + i) % TeamSize);
+			if(i >= TeamSize || !state->players[Index].alive)
+			{
+				w.Put(i < TeamSize);
+				w.Zero(VIEW_PLAYER_SIZE - 1);
+				continue;
+			}
+			const ArenaPlayer &p = state->players[Index];
+			const ArenaFlag &Target = state->flags[p.team ^ 1];
+			w.Put(1.0f);
+			w.Put(1.0f);
+			Position(p.x, p.y);
+			w.Put(p.vx * Side / 15.0f);
+			w.Put(p.vy / 15.0f);
+			w.Put(p.health / 10.0f);
+			w.Put(p.armor / 10.0f);
+			w.Put(std::min(p.reload_ticks / 25.0f, 2.0f));
+			w.Put(Target.status == ARENA_FLAG_CARRIED && Target.carrier == p.id);
+			Path(p.x, p.y, Own.stand_x, Own.stand_y);
+			Path(p.x, p.y, Enemy.stand_x, Enemy.stand_y);
+			Path(p.x, p.y, Own.x, Own.y);
+			Path(p.x, p.y, Enemy.x, Enemy.y);
+			w.OneHot(p.weapon, ARENA_NUM_WEAPONS);
+			for(int k = 0; k < ARENA_NUM_WEAPONS; k++)
+				w.Put(p.ammo[k] < 0 ? 1.0f : p.ammo[k] / 10.0f);
+		}
+	}
+	for(const ArenaFlag *pFlag : {&Own, &Enemy})
+	{
+		const ArenaFlag &Home = pFlag == &Own ? Enemy : Own;
+		w.OneHot(pFlag->status, 3);
+		Position(pFlag->x, pFlag->y);
+		Path(pFlag->x, pFlag->y, Home.stand_x, Home.stand_y);
+		w.Put(pFlag->return_ticks / 1500.0f);
+	}
+	w.Put(TeamSize / 4.0f);
+	Path(Own.stand_x, Own.stand_y, Enemy.stand_x, Enemy.stand_y);
+	w.Put(state->players[player].alive);
 }
 
 void arena_policy_decode(ArenaMap *map, const ArenaState *state, int player, const int32_t *action, ArenaInput *input)

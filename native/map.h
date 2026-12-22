@@ -3,7 +3,6 @@
 
 #include <atomic>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -46,5 +45,4 @@ private:
 	std::vector<int32_t> m_NearestFree;
 	std::vector<uint8_t> m_NextToSolid;
 	std::unique_ptr<std::atomic<uint16_t *>[]> m_pFields;
-	std::mutex m_FieldLock;
 };

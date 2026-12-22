@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <map>
+#include <mutex>
 #include <queue>
 
 namespace {
@@ -94,11 +95,6 @@ const uint16_t *ArenaMap::Field(int Target)
 	if(pField)
 		return pField;
 
-	std::lock_guard<std::mutex> Lock(m_FieldLock);
-	pField = m_pFields[Target].load(std::memory_order_acquire);
-	if(pField)
-		return pField;
-
 	pField = new uint16_t[m_Width * m_Height];
 	std::fill_n(pField, m_Width * m_Height, UNREACHABLE);
 	typedef std::pair<int, int> Entry;
@@ -129,8 +125,13 @@ const uint16_t *ArenaMap::Field(int Target)
 			}
 		}
 	}
-	m_pFields[Target].store(pField, std::memory_order_release);
-	return pField;
+
+	// Another thread can finish the same field first. Then its copy is used.
+	uint16_t *pFirst = nullptr;
+	if(m_pFields[Target].compare_exchange_strong(pFirst, pField, std::memory_order_acq_rel))
+		return pField;
+	delete[] pField;
+	return pFirst;
 }
 
 float ArenaMap::Distance(float x0, float y0, float x1, float y1)

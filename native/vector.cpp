@@ -173,12 +173,13 @@ struct ArenaVector
 				Access.GiveFlag(Team * m_TeamSize + NextRandom(&Slot.m_Random) % m_TeamSize);
 	}
 
-	void Observe(const CSlot &Slot, float *pObservations, uint8_t *pAlive)
+	void Observe(const CSlot &Slot, float *pObservations, float *pViews, uint8_t *pAlive)
 	{
-		int Size = arena_policy_observation_size();
+		int Size = arena_policy_observation_size(), ViewSize = arena_policy_team_view_size();
 		for(int p = 0; p < NumPlayers(); p++)
 		{
 			arena_policy_observe(Slot.m_pMap, &Slot.m_State, p, pObservations + p * Size);
+			arena_policy_team_view(Slot.m_pMap, &Slot.m_State, p, pViews + p * ViewSize);
 			pAlive[p] = Slot.m_State.players[p].alive;
 		}
 	}
@@ -227,7 +228,7 @@ struct ArenaVector
 		}
 	}
 
-	void Step(CSlot &Slot, const int32_t *pActions, float *pObservations, uint8_t *pAlive, float *pSignals, uint8_t *pDone)
+	void Step(CSlot &Slot, const int32_t *pActions, float *pObservations, float *pViews, uint8_t *pAlive, float *pSignals, uint8_t *pDone)
 	{
 		int Heads = arena_policy_num_heads();
 		ArenaInput aInputs[ARENA_MAX_PLAYERS];
@@ -243,7 +244,7 @@ struct ArenaVector
 		*pDone = Slot.m_State.tick >= Slot.m_EndTick;
 		if(*pDone)
 			Reset(Slot, false);
-		Observe(Slot, pObservations, pAlive);
+		Observe(Slot, pObservations, pViews, pAlive);
 	}
 };
 
@@ -269,20 +270,22 @@ ArenaVector *arena_vector_create(ArenaMap *const *maps, int num_maps, int num_ma
 
 void arena_vector_destroy(ArenaVector *vector) { delete vector; }
 
-void arena_vector_observe(ArenaVector *vector, float *observations, uint8_t *alive)
+void arena_vector_observe(ArenaVector *vector, float *observations, float *team_views, uint8_t *alive)
 {
-	int Players = vector->NumPlayers(), Size = arena_policy_observation_size();
+	int Players = vector->NumPlayers(), Size = arena_policy_observation_size(), ViewSize = arena_policy_team_view_size();
 	vector->m_Workers.Run(vector->m_Slots.size(), [=](int i) {
-		vector->Observe(vector->m_Slots[i], observations + (size_t)i * Players * Size, alive + i * Players);
+		vector->Observe(vector->m_Slots[i], observations + (size_t)i * Players * Size,
+			team_views + (size_t)i * Players * ViewSize, alive + i * Players);
 	});
 }
 
-void arena_vector_step(ArenaVector *vector, const int32_t *actions, float *observations, uint8_t *alive,
+void arena_vector_step(ArenaVector *vector, const int32_t *actions, float *observations, float *team_views, uint8_t *alive,
 	float *signals, uint8_t *done)
 {
 	int Players = vector->NumPlayers(), Size = arena_policy_observation_size(), Heads = arena_policy_num_heads();
+	int ViewSize = arena_policy_team_view_size();
 	vector->m_Workers.Run(vector->m_Slots.size(), [=](int i) {
 		vector->Step(vector->m_Slots[i], actions + i * Players * Heads, observations + (size_t)i * Players * Size,
-			alive + i * Players, signals + i * Players * NUM_SIGNALS, done + i);
+			team_views + (size_t)i * Players * ViewSize, alive + i * Players, signals + i * Players * NUM_SIGNALS, done + i);
 	});
 }

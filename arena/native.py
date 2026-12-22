@@ -31,6 +31,8 @@ _SIGNATURES = {
         + [POINTER(c_char_p), POINTER(c_char_p), c_int, TICK_CALLBACK, c_void_p],
     ),
     "arena_policy_observation_size": (c_int, []),
+    "arena_policy_team_view_size": (c_int, []),
+    "arena_policy_team_view": (None, [c_void_p, POINTER(State), c_int, _FLOATS]),
     "arena_policy_num_heads": (c_int, []),
     "arena_policy_head_sizes": (None, [_INTS]),
     "arena_policy_observe": (None, [c_void_p, POINTER(State), c_int, _FLOATS]),
@@ -41,8 +43,8 @@ _SIGNATURES = {
         [POINTER(c_void_p)] + [c_int] * 4 + [c_uint64, c_int, c_int, c_float],
     ),
     "arena_vector_destroy": (None, [c_void_p]),
-    "arena_vector_observe": (None, [c_void_p, _FLOATS, _BYTES]),
-    "arena_vector_step": (None, [c_void_p, _INTS, _FLOATS, _BYTES, _FLOATS, _BYTES]),
+    "arena_vector_observe": (None, [c_void_p, _FLOATS, _FLOATS, _BYTES]),
+    "arena_vector_step": (None, [c_void_p, _INTS, _FLOATS, _FLOATS, _BYTES, _FLOATS, _BYTES]),
 }
 
 

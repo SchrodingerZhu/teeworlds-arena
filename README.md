@@ -10,13 +10,13 @@ You need [Nix](https://nixos.org/) with flakes.
 
 ```sh
 # Watch a live match. DDNet opens and joins as a spectator.
-nix run . -- live scripted template --watch
+nix run . -- live ppo scripted --watch
 
 # Play matches without graphics.
-nix run . -- match scripted template --map ctf1,ctf3 --games 4
+nix run . -- match ppo scripted --map ctf1,ctf3 --games 4
 
 # Play every pair of agents.
-nix run . -- tournament scripted template
+nix run . -- tournament ppo scripted template
 ```
 
 In DDNet, you follow one player at first. Click to change to the free view. Use `+` and `-` on the numeric keypad to zoom.
@@ -27,6 +27,7 @@ To join a live match from a different computer, start DDNet with `DDNet 'connect
 
 | Agent | Description |
 | --- | --- |
+| `ppo` | Learned with self-play |
 | `scripted` | Written by hand, with one defender |
 | `template` | Smallest example. Copy it to start |
 

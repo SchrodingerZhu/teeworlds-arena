@@ -118,8 +118,11 @@ int arena_live_run(const char *data_dir, const char *run_dir, const char *map, i
 // Observation and action coding of the learned policy.
 int arena_policy_observation_size();
 int arena_policy_num_heads();
+int arena_policy_team_view_size();
 void arena_policy_head_sizes(int32_t *sizes);
 void arena_policy_observe(ArenaMap *map, const ArenaState *state, int player, float *out);
+// The full game as one team sees it, for the value network in training. `player` comes first.
+void arena_policy_team_view(ArenaMap *map, const ArenaState *state, int player, float *out);
 void arena_policy_decode(ArenaMap *map, const ArenaState *state, int player, const int32_t *action, ArenaInput *input);
 
 // Batches of matches for training. Arrays are ordered [match][player].
@@ -127,7 +130,7 @@ int arena_vector_num_signals();
 ArenaVector *arena_vector_create(ArenaMap *const *maps, int num_maps, int num_matches, int team_size,
 	int num_threads, uint64_t seed, int max_ticks, int frame_skip, float scatter_probability);
 void arena_vector_destroy(ArenaVector *vector);
-void arena_vector_observe(ArenaVector *vector, float *observations, uint8_t *alive);
-void arena_vector_step(ArenaVector *vector, const int32_t *actions, float *observations, uint8_t *alive,
+void arena_vector_observe(ArenaVector *vector, float *observations, float *team_views, uint8_t *alive);
+void arena_vector_step(ArenaVector *vector, const int32_t *actions, float *observations, float *team_views, uint8_t *alive,
 	float *signals, uint8_t *done);
 }

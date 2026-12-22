@@ -1,4 +1,4 @@
-"""Trains the ppo agent with self-play. See docs/training.md."""
+"""Trains the ppo agent with multi-agent PPO and self-play. See docs/training.md."""
 
 import argparse
 import ctypes
@@ -19,20 +19,20 @@ from .types import TICKS_PER_SECOND
 
 # Reward for each signal, in the order of native/vector.cpp.
 REWARDS = {
-    "kill": 0.3,
-    "death": -0.3,
-    "damage_dealt": 0.03,
-    "damage_taken": -0.02,
-    "flag_grab": 0.3,
+    "kill": 0.1,
+    "death": -0.1,
+    "damage_dealt": 0.01,
+    "damage_taken": -0.007,
+    "flag_grab": 0.5,
     "flag_return": 0.5,
-    "flag_capture": 0.5,
-    "team_capture": 2.0,
-    "enemy_capture": -2.0,
-    "team_carry": 1.0,
-    "enemy_carry": -1.0,
-    "to_enemy_flag": 0.006,
-    "to_own_flag": 0.01,
-    "healing": 0.02,
+    "flag_capture": 1.0,
+    "team_capture": 4.0,
+    "enemy_capture": -4.0,
+    "team_carry": 2.0,
+    "enemy_carry": -2.0,
+    "to_enemy_flag": 0.015,
+    "to_own_flag": 0.015,
+    "healing": 0.01,
 }
 SIGNALS = list(REWARDS)
 
@@ -60,12 +60,16 @@ class Envs:
         self.players, self.matches = players, first_match
         self.team, self.match = np.concatenate(self.team), np.concatenate(self.match)
         self.observations = np.zeros((players, observation_size()), np.float32)
+        self.views = np.zeros((players, self.lib.arena_policy_team_view_size()), np.float32)
         self.alive = np.zeros(players, np.uint8)
         self.signals = np.zeros((players, len(SIGNALS)), np.float32)
         self.done = np.zeros(first_match, np.uint8)
         for handle, rows, _ in self.parts:
             self.lib.arena_vector_observe(
-                handle, native.pointer(self.observations[rows]), native.pointer(self.alive[rows], ctypes.c_uint8)
+                handle,
+                native.pointer(self.observations[rows]),
+                native.pointer(self.views[rows]),
+                native.pointer(self.alive[rows], ctypes.c_uint8),
             )
 
     def step(self, actions: np.ndarray) -> None:
@@ -75,14 +79,15 @@ class Envs:
                 handle,
                 native.pointer(actions[rows], ctypes.c_int32),
                 native.pointer(self.observations[rows]),
+                native.pointer(self.views[rows]),
                 native.pointer(self.alive[rows], ctypes.c_uint8),
                 native.pointer(self.signals[rows]),
                 native.pointer(self.done[matches], ctypes.c_uint8),
             )
 
 
-def trunk(width: int, depth: int) -> nn.Sequential:
-    layers, size = [], observation_size()
+def trunk(size: int, width: int, depth: int) -> nn.Sequential:
+    layers = []
     for _ in range(depth):
         layers += [nn.Linear(size, width), nn.LayerNorm(width), nn.ReLU()]
         size = width
@@ -90,10 +95,15 @@ def trunk(width: int, depth: int) -> nn.Sequential:
 
 
 class ActorCritic(nn.Module):
+    """The actor sees what one player sees. The critic also sees the full game, and only training uses it."""
+
     def __init__(self, width: int, depth: int):
         super().__init__()
         self.depth = depth
-        self.actor, self.critic = trunk(width, depth), trunk(width, depth)
+        self.actor, self.critic = (
+            trunk(observation_size(), width, depth),
+            trunk(observation_size() + native.library().arena_policy_team_view_size(), width, depth),
+        )
         self.head, self.value = nn.Linear(width, sum(head_sizes())), nn.Linear(width, 1)
         nn.init.orthogonal_(self.head.weight, 0.01)
         nn.init.zeros_(self.head.bias)
@@ -101,8 +111,11 @@ class ActorCritic(nn.Module):
     def log_probs(self, x: torch.Tensor) -> list[torch.Tensor]:
         return [p.log_softmax(-1) for p in self.head(self.actor(x)).float().split(head_sizes(), -1)]
 
-    def values(self, x: torch.Tensor) -> torch.Tensor:
-        return self.value(self.critic(x)).float().squeeze(-1)
+    def policy_state(self) -> dict[str, torch.Tensor]:
+        return {k: v.detach().cpu().clone() for k, v in self.state_dict().items() if is_policy(k)}
+
+    def values(self, x: torch.Tensor, view: torch.Tensor) -> torch.Tensor:
+        return self.value(self.critic(torch.cat([x, view], -1))).float().squeeze(-1)
 
     def act(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         heads = self.log_probs(x)
@@ -127,6 +140,10 @@ class ActorCritic(nn.Module):
         temporary.replace(path)
 
 
+def is_policy(name: str) -> bool:
+    return name.startswith(("actor.", "head."))
+
+
 def chosen(heads: list[torch.Tensor], actions: torch.Tensor) -> torch.Tensor:
     return sum(p.gather(-1, actions[:, i : i + 1]).squeeze(-1) for i, p in enumerate(heads))
 
@@ -146,9 +163,13 @@ def train(args) -> None:
     iteration = 0
     if args.resume:
         saved = torch.load(args.resume, map_location=device)
-        model.load_state_dict(saved["model"])
-        optimizer.load_state_dict(saved["optimizer"])
         pool, iteration = saved["pool"], saved["iteration"]
+        if args.new_critic:
+            model.load_state_dict({k: v for k, v in saved["model"].items() if is_policy(k)}, strict=False)
+        else:
+            model.load_state_dict(saved["model"])
+            optimizer.load_state_dict(saved["optimizer"])
+    first_iteration = iteration
     mixed = torch.autocast(device.type, torch.bfloat16)
 
     # In some matches one team uses an earlier version of the policy.
@@ -160,6 +181,7 @@ def train(args) -> None:
 
     steps, players = args.horizon, envs.players
     observations = torch.zeros((steps, players, observation_size()), dtype=torch.float16, device=device)
+    views = torch.zeros((steps, *envs.views.shape), dtype=torch.float16, device=device)
     actions = torch.zeros((steps, players, len(head_sizes())), dtype=torch.long, device=device)
     old_log_probs, values, rewards, alive, done = (torch.zeros((steps, players), device=device) for _ in range(5))
     weights = torch.tensor(list(REWARDS.values()), device=device)
@@ -172,22 +194,23 @@ def train(args) -> None:
         for group in optimizer.param_groups:
             group["lr"] = rate
         if iteration % args.snapshot_every == 0:
-            pool.append({k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+            pool.append(model.policy_state())
             # Keep the newest versions and a sample of the old ones.
             if len(pool) > 24:
                 pool.pop(random.randrange(len(pool) - 8))
-        rival.load_state_dict(random.choice(pool))
+        rival.load_state_dict({k: v for k, v in random.choice(pool).items() if is_policy(k)}, strict=False)
 
         began = time.monotonic()
         totals = np.zeros(len(SIGNALS))
         past_captures = 0
         for t in range(steps):
             observations[t] = torch.from_numpy(envs.observations).to(device)
+            views[t] = torch.from_numpy(envs.views).to(device)
             alive[t] = torch.from_numpy(envs.alive).to(device)
             with torch.no_grad(), mixed:
                 x = observations[t].float()
                 action, log_prob = model.act(x)
-                values[t] = model.values(x)
+                values[t] = model.values(x, views[t].float())
                 if len(past_rows):
                     action[past_rows] = rival.act(x[past_rows])[0]
             actions[t], old_log_probs[t] = action, log_prob
@@ -199,7 +222,9 @@ def train(args) -> None:
         collected = time.monotonic()
 
         with torch.no_grad(), mixed:
-            following = model.values(torch.from_numpy(envs.observations).to(device))
+            following = model.values(
+                torch.from_numpy(envs.observations).to(device), torch.from_numpy(envs.views).to(device)
+            )
         advantages = torch.zeros_like(rewards)
         gain = torch.zeros(players, device=device)
         for t in reversed(range(steps)):
@@ -213,18 +238,18 @@ def train(args) -> None:
         flat = lambda x: x.flatten(0, 1)  # noqa: E731
         keep = learner.repeat(steps)
         rows = keep.nonzero().squeeze(-1)
-        data = [flat(x) for x in (observations, actions, old_log_probs, advantages, targets, alive)]
+        data = [flat(x) for x in (observations, actions, old_log_probs, advantages, targets, alive, views)]
         playing = data[5].bool() & keep
         mean, std = data[3][playing].mean(), data[3][playing].std()
         sums = torch.zeros(4, device=device)
         batches = 0
         for _ in range(args.epochs):
             for index in rows[torch.randperm(len(rows), device=device)].split(args.batch):
-                x, a, old, advantage, target, mask = (d[index] for d in data)
+                x, a, old, advantage, target, mask, view = (d[index] for d in data)
                 x = x.float()
                 with mixed:
                     heads = model.log_probs(x)
-                    value = model.values(x)
+                    value = model.values(x, view.float())
                 difference = chosen(heads, a) - old
                 ratio = difference.exp()
                 advantage = (advantage - mean) / (std + 1e-8)
@@ -234,7 +259,10 @@ def train(args) -> None:
                 policy_loss = -(gains * mask).sum() / count
                 entropy = (entropy * mask).sum() / count
                 value_loss = nn.functional.smooth_l1_loss(value, target)
-                loss = policy_loss + args.value_weight * value_loss - args.entropy * entropy
+                loss = args.value_weight * value_loss
+                # A new critic learns alone at first, because its advice is still wrong.
+                if not (args.new_critic and iteration - first_iteration < 10):
+                    loss = loss + policy_loss - args.entropy * entropy
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -287,8 +315,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--out", type=Path, default=Path("runs/train"))
     parser.add_argument("--resume", type=Path, help="checkpoint.pt of an earlier run")
+    parser.add_argument("--new-critic", action="store_true", help="take only the policy from --resume")
     parser.add_argument("--minutes", type=float, default=120)
-    parser.add_argument("--maps", default="ctf1,ctf3,ctf4,ctf7")
+    parser.add_argument("--maps", default="ctf1,ctf3,ctf4,ctf5,ctf7")
     parser.add_argument("--team-sizes", type=int, nargs="+", default=[2, 3, 4])
     parser.add_argument("--matches", type=int, default=1200)
     parser.add_argument("--match-seconds", type=int, default=120)
