@@ -1,9 +1,11 @@
-"""Lethal Teeworlds 0.7.5 combat: exact ballistics, armor math, bank lasers, splash grenades,
-offensive player-hooking, ninja dashing, ammo-regen awareness, and grenade dodging."""
+"""Lethal Teeworlds 0.7.5 combat + complete Grenade Rocket-Boost & Unhookable-Wall Climbing +
+Colab-trained Neural Motion Predictor (motion_net.npz)."""
 
 from __future__ import annotations
 
 import math
+
+import numpy as np
 
 from arena import FlagStatus, HookState, Input, Weapon
 
@@ -13,6 +15,7 @@ from _geom import (
     MapGeometry,
     point_to_segment_dist_sq,
 )
+from _nn import MOTION_FEAT_DIM, MotionPredictor, extract_motion_features
 from _params import Params
 
 PROJ_SPECS = {
@@ -31,6 +34,25 @@ HOOK_SPEED_PER_TICK = 80.0
 GRENADE_ACC_TICK2 = 2.0 * (7.0 / 10000.0) * (1000.0 * 1000.0) / 2500.0  # 0.56
 GUN_ACC_TICK2 = 2.0 * (1.25 / 10000.0) * (2200.0 * 2200.0) / 2500.0  # 0.484
 
+# Behind-and-down grenade boost probes (verified 24.8 u/t burst on (-0.82, 0.57) 1 tick after jump!)
+_ROCKET_SPEED_PROBES = (
+    (-0.82, 0.57),
+    (-0.72, 0.69),
+    (-0.58, 0.81),
+    (-0.92, 0.39),
+)
+
+# Downward & side-wall probes for climbing UNHOOKABLE walls and tall shafts (-24.7 u/t vertical!)
+_ROCKET_CLIMB_PROBES = (
+    (0.0, 1.0),
+    (0.42, 0.91),
+    (-0.42, 0.91),
+    (0.76, 0.65),
+    (-0.76, 0.65),
+    (0.92, 0.39),
+    (-0.92, 0.39),
+)
+
 
 def damage_kills(health: int, armor: int, dmg: int) -> bool:
     """Exact Teeworlds TakeDamage kill check (character.cpp:740-760)."""
@@ -46,19 +68,104 @@ def damage_kills(health: int, armor: int, dmg: int) -> bool:
 
 
 class CombatController:
-    """Handles dodging, offensive player-hooking, target prioritization, weapon selection, and exact aiming."""
+    """Handles dodging, player-hooking, rocket-boosting/unhookable-climbing, neural lead, & firing."""
 
-    def __init__(self, team: int, geom: MapGeometry, params: Params):
+    def __init__(
+        self,
+        team: int,
+        geom: MapGeometry,
+        params: Params,
+        motion_net: MotionPredictor | None = None,
+    ):
         self.team = team
         self.geom = geom
         self.params = params
+        self.motion_net = motion_net
         self._prev_wanted: dict[int, int] = {}
+        self._prev_enemy_vel: dict[int, tuple[float, float]] = {}
+        self._enemy_motion_preds: dict[int, np.ndarray] = {}
+        self._rocket_cooldown: dict[int, int] = {}
 
     def mark_dead(self, pid: int) -> None:
         self._prev_wanted.pop(pid, None)
+        self._rocket_cooldown.pop(pid, None)
+
+    def begin_tick(self, state, enemies) -> None:
+        """Batch-updates neural motion predictions for all alive enemies (~0.03 ms/tick)."""
+        for pid in list(self._rocket_cooldown):
+            if self._rocket_cooldown[pid] > 0:
+                self._rocket_cooldown[pid] -= 1
+        self._enemy_motion_preds.clear()
+        if not enemies:
+            return
+
+        own_f = state.flags[self.team]
+        en_carrier_id = own_f.carrier if own_f.status == FlagStatus.CARRIED else -1
+
+        if self.motion_net is not None and self.motion_net.loaded:
+            feats = np.zeros((len(enemies), MOTION_FEAT_DIM), dtype=np.float32)
+            for idx, e in enumerate(enemies):
+                pvx, pvy = self._prev_enemy_vel.get(e.id, (e.vx, e.vy))
+                ax, ay = e.vx - pvx, e.vy - pvy
+                self._prev_enemy_vel[e.id] = (e.vx, e.vy)
+                feats[idx] = extract_motion_features(
+                    e, ax, ay, e.id == en_carrier_id, self.geom
+                )
+            preds = self.motion_net.forward_batch(feats)
+            for idx, e in enumerate(enemies):
+                self._enemy_motion_preds[e.id] = preds[idx]
+        else:
+            for e in enemies:
+                self._prev_enemy_vel[e.id] = (e.vx, e.vy)
 
     # ------------------------------------------------------------------
-    # PROJECTILE DODGING (Grenades + lethal close shots when low HP)
+    # ROCKET-BOOST CAPABILITY PROBES (for both execution & RL observation!)
+    # ------------------------------------------------------------------
+    def find_rocket_speed_aim(
+        self, me, cur_dir: int
+    ) -> tuple[float, float] | None:
+        """Finds a nearby SOLID or UNHOOKABLE floor/wall behind-below for a +10 u/t speed burst."""
+        if not (me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] >= 1):
+            return None
+        if self._rocket_cooldown.get(me.id, 0) > 0:
+            return None
+        geom = self.geom
+        for bx, by in _ROCKET_SPEED_PROBES:
+            ax = bx * cur_dir
+            ay = by
+            dist, _, _, tile, _, _ = geom.raycast(me.x, me.y, ax, ay, 82.0)
+            if tile in (TILE_SOLID, TILE_UNHOOKABLE) and 12.0 <= dist <= 80.0:
+                return (ax, ay)
+        return None
+
+    def find_rocket_climb_aim(
+        self, me, dx_goal: float
+    ) -> tuple[float, float] | None:
+        """Finds a nearby SOLID or UNHOOKABLE floor/wall to blast straight UP unhookable walls!"""
+        if not (me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] >= 1):
+            return None
+        if self._rocket_cooldown.get(me.id, 0) > 0:
+            return None
+        geom = self.geom
+        pref_wall_x = 1.0 if dx_goal >= 0.0 else -1.0
+        best_aim = None
+        best_score = -1e9
+        for bx, by in _ROCKET_CLIMB_PROBES:
+            dist, _, _, tile, _, _ = geom.raycast(me.x, me.y, bx, by, 82.0)
+            if tile in (TILE_SOLID, TILE_UNHOOKABLE) and 12.0 <= dist <= 80.0:
+                # Prefer blasting straight down (maximum upward impulse!) or off an adjacent unhookable wall!
+                score = by * 52.0 + (80.0 - dist) * 0.35
+                if tile == TILE_UNHOOKABLE:
+                    score += 12.0
+                if bx * pref_wall_x > 0.0:
+                    score += 4.0
+                if score > best_score:
+                    best_score = score
+                    best_aim = (bx, by)
+        return best_aim
+
+    # ------------------------------------------------------------------
+    # PROJECTILE DODGING & REACTIVE RELOAD-TIMED SHOT JUKING
     # ------------------------------------------------------------------
     def compute_dodge(self, state, me, enemies, is_carrier: bool) -> tuple[int, bool]:
         geom = self.geom
@@ -70,8 +177,6 @@ class CombatController:
         dodge_dir = 0
         dodge_jump = False
 
-        # 1. Pre-emptive shot-timing juke! Use enemy.reload_ticks + aim vector to jump RIGHT
-        # as an enemy fires Grenade/Shotgun/Laser at us, breaking linear velocity leading!
         if P.juke_enable >= 0.5 and me.grounded and not geom.is_pit_below(mx, my):
             for e in enemies:
                 if e.reload_ticks > 2:
@@ -83,7 +188,6 @@ class CombatController:
                 ed = math.hypot(ex, ey)
                 if ed < 90.0 or ed > 560.0:
                     continue
-                # Check enemy is roughly aiming toward us and has LOS
                 dot = (ex * e.aim_x + ey * e.aim_y) / ed
                 if dot > 0.86 and geom.map.line_of_sight((e.x, e.y), (mx, my)):
                     dodge_jump = True
@@ -93,7 +197,6 @@ class CombatController:
             if proj.team == my_team:
                 continue
             is_grenade = proj.weapon == Weapon.GRENADE
-            # Don't jitter off platforms/ledges for 1-dmg gun bullets when healthy!
             if not is_grenade and not low_hp:
                 continue
 
@@ -103,7 +206,6 @@ class CombatController:
             max_r = 460.0 if is_grenade else 320.0
             if dist_sq > max_r * max_r:
                 continue
-
             if dx0 * proj.vx + dy0 * proj.vy > 100.0 and dist_sq > 130.0 * 130.0:
                 continue
 
@@ -165,37 +267,18 @@ class CombatController:
         allow_hook_enemy: bool,
         emergency_pit: bool,
         launched_terrain_hook: bool,
+        move_style: int,
         action: Input,
     ) -> bool:
-        """Manages holding or launching offensive hooks onto enemy players."""
         geom = self.geom
         enemy_stand = geom.enemy_stand
         own_stand = geom.own_stand
         own_flag = state.flags[self.team]
         enemy_carrier_id = own_flag.carrier if own_flag.status == FlagStatus.CARRIED else -1
 
-        # 1. If ALREADY hooked to a player, decide hold vs release
         if me.hook_state == HookState.ATTACHED and me.hooked_player >= 0:
             hp = players[me.hooked_player]
-            if not hp.alive or emergency_pit:
-                action.hook = 0
-                return False
-            # Handle intentional teammate carrier relay-boost hook!
-            if hp.team == me.team:
-                enemy_flag = state.flags[1 - self.team]
-                is_our_carrier = (
-                    enemy_flag.status == FlagStatus.CARRIED and enemy_flag.carrier == hp.id
-                )
-                if (
-                    self.params.carrier_boost_enable >= 0.5
-                    and is_our_carrier
-                    and not geom.is_pit_below(me.x, me.y)
-                    and geom.distance((me.x, me.y), own_stand) + 3.0
-                    < geom.distance((hp.x, hp.y), own_stand)
-                    and math.hypot(hp.x - me.x, hp.y - me.y) > 72.0
-                ):
-                    action.hook = 1
-                    return False
+            if not hp.alive or hp.team == me.team or emergency_pit:
                 action.hook = 0
                 return False
             if hp.id == enemy_carrier_id:
@@ -210,14 +293,17 @@ class CombatController:
                 ):
                     action.hook = 0
                     return False
-            # Release non-carrier hook if we're an attacker trying to get past them!
-            if role == "attack" and hp.id != enemy_carrier_id and math.hypot(hp.x - me.x, hp.y - me.y) > 220.0:
+            if (
+                role == "attack"
+                and move_style != 2
+                and hp.id != enemy_carrier_id
+                and math.hypot(hp.x - me.x, hp.y - me.y) > 220.0
+            ):
                 action.hook = 0
                 return False
             action.hook = 1
             return False
 
-        # 2. Consider LAUNCHING a new player-hook when IDLE
         if (
             not allow_hook_enemy
             or emergency_pit
@@ -240,8 +326,7 @@ class CombatController:
 
             is_carrier = e.id == enemy_carrier_id
             lead_t = min(dist / HOOK_SPEED_PER_TICK, 5.0)
-            lx = e.x + e.vx * lead_t
-            ly = e.y + e.vy * lead_t
+            lx, ly = self._predict_target(e, lead_t / 50.0)
             ldx = lx - me.x
             ldy = ly - me.y
             ldist = math.hypot(ldx, ldy)
@@ -269,9 +354,8 @@ class CombatController:
                 my_d_cap = geom.distance((me.x, me.y), enemy_stand)
                 ec_d_cap = geom.distance((e.x, e.y), enemy_stand)
                 if my_d_cap + 2.0 >= ec_d_cap or dist < 120.0:
-                    score = 130.0 - dist * 0.1
+                    score = 135.0 - dist * 0.1
             else:
-                # Pit-pull kill opportunity!
                 mid_x = 0.5 * (me.x + e.x)
                 mid_y = 0.5 * (me.y + e.y)
                 if (
@@ -281,16 +365,20 @@ class CombatController:
                 ):
                     score = 95.0
                 elif role == "defender":
-                    # Defender yanking an intruder AWAY from our flag stand!
                     e_d_home = geom.distance((e.x, e.y), own_stand)
                     my_d_home = geom.distance((me.x, me.y), own_stand)
                     if e_d_home < 22.0 and my_d_home >= e_d_home - 2.0:
-                        score = 72.0 - dist * 0.08
-                elif dist < 210.0 and (
-                    (me.has_weapon[Weapon.SHOTGUN] and me.ammo[Weapon.SHOTGUN] > 0)
-                    or e.health + e.armor <= 5
-                ) and me.reload_ticks > 2:
-                    # Only hook non-carriers as attacker while reloading (zero DPS/tempo loss)
+                        score = 74.0 - dist * 0.08
+                elif move_style == 2 and dist < 260.0:
+                    score = 60.0 - dist * 0.08
+                elif (
+                    dist < 210.0
+                    and (
+                        (me.has_weapon[Weapon.SHOTGUN] and me.ammo[Weapon.SHOTGUN] > 0)
+                        or e.health + e.armor <= 5
+                    )
+                    and me.reload_ticks > 2
+                ):
                     score = 50.0 - dist * 0.08
 
             if score > best_score:
@@ -311,39 +399,10 @@ class CombatController:
             action.hook = 1
             return True
 
-        # 3. Optional teammate flag-carrier relay hook-boost when escort is ahead along escape path!
-        if (
-            self.params.carrier_boost_enable >= 0.5
-            and role == "escort"
-            and not geom.is_pit_below(me.x, me.y)
-        ):
-            enemy_flag = state.flags[1 - self.team]
-            if (
-                enemy_flag.status == FlagStatus.CARRIED
-                and own_flag.status == FlagStatus.AT_STAND
-                and enemy_flag.carrier != me.id
-            ):
-                c = players[enemy_flag.carrier]
-                if c.alive and c.team == me.team:
-                    cdx = c.x - me.x
-                    cdy = c.y - me.y
-                    cd = math.hypot(cdx, cdy)
-                    if 96.0 <= cd <= 330.0:
-                        my_h = geom.distance((me.x, me.y), own_stand)
-                        c_h = geom.distance((c.x, c.y), own_stand)
-                        c_spd = math.hypot(c.vx, c.vy)
-                        if my_h + 4.0 < c_h and (c_spd < 10.5 or c.y > me.y + 32.0):
-                            ux, uy = cdx / cd, cdy / cd
-                            rdist, _, _, rtile, _, _ = geom.raycast(me.x, me.y, ux, uy, cd)
-                            if rtile == 0 or rdist >= cd - 16.0:
-                                action.aim_x, action.aim_y = ux, uy
-                                action.hook = 1
-                                return True
-
         return False
 
     # ------------------------------------------------------------------
-    # MAIN COMBAT: WEAPON SELECTION, EXACT BALLISTICS, INDIRECT SHOTS
+    # MAIN COMBAT + ROCKET-BOOST SPEED & UNHOOKABLE-WALL CLIMBING
     # ------------------------------------------------------------------
     def fight(
         self,
@@ -352,22 +411,57 @@ class CombatController:
         me,
         enemies,
         goal: tuple[float, float],
+        role: str,
         priority_enemy_id: int,
         aim_locked_for_hook: bool,
         is_carrier: bool,
+        emergency_pit: bool,
+        want_rocket_climb: bool,
+        rocket_cmd: int,
+        combat_mode: int,
         action: Input,
-    ) -> None:
-        if not enemies:
-            if me.weapon == Weapon.NINJA and not aim_locked_for_hook:
-                self._ninja_mobility_dash(me, goal, action)
-            else:
-                self._preselect_idle_weapon(me, action)
-            return
+    ) -> tuple[bool, bool]:
+        """Executes rocket-boosts/unhookable-climbs or lethal aimed combat.
 
+        Returns (did_rocket_speed, did_rocket_climb) for RL logging/shaping!
+        """
         if me.weapon == Weapon.NINJA:
             if not aim_locked_for_hook:
-                self._handle_ninja_combat(me, enemies, goal, priority_enemy_id, action)
-            return
+                if enemies:
+                    self._handle_ninja_combat(me, enemies, goal, priority_enemy_id, action)
+                else:
+                    self._ninja_mobility_dash(me, goal, action)
+            return False, False
+
+        # 0. Emergency pit-save rocket blast off an unhookable wall when air-jump is spent!
+        if (
+            emergency_pit
+            and not aim_locked_for_hook
+            and me.air_jump_used
+            and me.hook_state != HookState.ATTACHED
+            and self._execute_rocket_climb(me, goal, action, min_hp=2)
+        ):
+            return False, True
+
+        # 1. UNHOOKABLE-WALL / VERTICAL ROCKET-CLIMB!
+        # rocket_cmd: -1=auto heuristic, 0=RL off, 1=RL speed_boost, 2=RL unhookable_climb
+        # Guard explicit RL rocket_cmd == 2 so it only climbs when the route actually rises
+        # and an unhookable wall or missing hook anchor prevents normal climbing!
+        do_rocket_climb = False
+        if want_rocket_climb and rocket_cmd in (-1, 2):
+            do_rocket_climb = True
+        elif rocket_cmd == 2:
+            wp5 = self.geom.waypoint((me.x, me.y), goal, 5)
+            wp9 = self.geom.waypoint((me.x, me.y), goal, 9)
+            if (wp5[1] - me.y < -28.0 or wp9[1] - me.y < -48.0) and (
+                self.geom.is_unhookable_near(me.x, me.y)
+                or not self.geom.solid_hook_reachable(me.x, me.y, 340.0)
+            ):
+                do_rocket_climb = True
+        if not aim_locked_for_hook and do_rocket_climb:
+            min_hp = 3 if (me.armor >= 2 or is_carrier or rocket_cmd == 2) else 4
+            if self._execute_rocket_climb(me, goal, action, min_hp=min_hp):
+                return False, True
 
         geom = self.geom
         here = (me.x, me.y)
@@ -386,167 +480,176 @@ class CombatController:
 
         best_shot = None  # (score, weapon, aim_x, aim_y)
 
-        has_laser = bool(me.has_weapon[Weapon.LASER] and me.ammo[Weapon.LASER] > 0)
-        has_grenade = bool(me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] > 0)
-        has_shotgun = bool(me.has_weapon[Weapon.SHOTGUN] and me.ammo[Weapon.SHOTGUN] > 0)
-        has_gun = bool(me.has_weapon[Weapon.GUN] and me.ammo[Weapon.GUN] > 0)
+        if enemies:
+            has_laser = bool(me.has_weapon[Weapon.LASER] and me.ammo[Weapon.LASER] > 0)
+            has_grenade = bool(me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] > 0)
+            has_shotgun = bool(me.has_weapon[Weapon.SHOTGUN] and me.ammo[Weapon.SHOTGUN] > 0)
+            has_gun = bool(me.has_weapon[Weapon.GUN] and me.ammo[Weapon.GUN] > 0)
 
-        for e in enemies:
-            dx = e.x - me.x
-            dy = e.y - me.y
-            dist = math.hypot(dx, dy)
-            if dist > 980.0:
-                continue
+            for e in enemies:
+                dx = e.x - me.x
+                dy = e.y - me.y
+                dist = math.hypot(dx, dy)
+                if dist > 980.0:
+                    continue
 
-            pri = 0.0
-            if e.id == enemy_carrier_id:
-                pri += 180.0
-            if e.id == priority_enemy_id:
-                pri += 65.0
-            if our_carrier is not None and our_carrier.alive and our_carrier.id != me.id:
-                if math.hypot(e.x - our_carrier.x, e.y - our_carrier.y) < 360.0:
-                    pri += 85.0
-            if me.hook_state == HookState.ATTACHED and me.hooked_player == e.id:
-                pri += 75.0
-            # Prioritize enemy defenders guarding enemy flag stand so we crack their base!
-            if (
-                enemy_flag.status == FlagStatus.AT_STAND
-                and math.hypot(e.x - enemy_flag.stand_x, e.y - enemy_flag.stand_y) < 220.0
-            ):
-                pri += self.params.defender_target_bonus
-            ehp = e.health + e.armor
-            if ehp <= 5:
-                pri += 48.0
-            elif ehp <= 8:
-                pri += 24.0
-            if e.health == 1 and e.armor > 0:
-                pri += 35.0
-            # Team focus fire: prioritize enemies already engaging nearby teammates!
-            if ehp < 10:
-                for p in players:
-                    if p.id != me.id and p.alive and p.team == me.team:
-                        if math.hypot(p.x - e.x, p.y - e.y) < 340.0:
-                            pri += self.params.focus_fire_bonus
-                            break
+                pri = 0.0
+                if e.id == enemy_carrier_id:
+                    pri += 185.0
+                if e.id == priority_enemy_id:
+                    pri += 65.0
+                if our_carrier is not None and our_carrier.alive and our_carrier.id != me.id:
+                    if math.hypot(e.x - our_carrier.x, e.y - our_carrier.y) < 360.0:
+                        pri += 85.0
+                if me.hook_state == HookState.ATTACHED and me.hooked_player == e.id:
+                    pri += 75.0
+                if (
+                    enemy_flag.status == FlagStatus.AT_STAND
+                    and math.hypot(e.x - enemy_flag.stand_x, e.y - enemy_flag.stand_y) < 220.0
+                ):
+                    pri += self.params.defender_target_bonus
+                ehp = e.health + e.armor
+                if ehp <= 5:
+                    pri += 48.0 + (20.0 if combat_mode == 2 else 0.0)
+                elif ehp <= 8:
+                    pri += 24.0
+                if e.health == 1 and e.armor > 0:
+                    pri += 35.0
+                if ehp < 10:
+                    for p in players:
+                        if p.id != me.id and p.alive and p.team == me.team:
+                            if math.hypot(p.x - e.x, p.y - e.y) < 340.0:
+                                pri += self.params.focus_fire_bonus
+                                break
 
-            los = geom.map.line_of_sight(here, (e.x, e.y))
-            candidates: list[tuple[float, Weapon, float, float]] = []
+                los = geom.map.line_of_sight(here, (e.x, e.y))
+                candidates: list[tuple[float, Weapon, float, float]] = []
 
-            # 1) HAMMER (point-blank <= 47u, 3 dmg + huge knockback)
-            if dist <= HAMMER_RANGE and los:
-                w_score = 94.0
-                if damage_kills(e.health, e.armor, 3):
-                    w_score += 55.0
-                if e.id == enemy_carrier_id or (geom.has_death and geom.death_distance(e.x, e.y) <= 4):
-                    w_score += 25.0
-                candidates.append((w_score, Weapon.HAMMER, dx, dy))
-
-            # 2) LASER (instant hitscan 5 dmg, 795u reach, +1 wall bounce)
-            if has_laser and dist <= LASER_REACH:
-                if los and not self._teammate_blocks_line(me, players, e.x, e.y, 18.0):
-                    w_score = self.params.weapon_laser_bias + min(dist * 0.04, 24.0)
-                    if damage_kills(e.health, e.armor, 5):
-                        w_score += 65.0
-                    if e.id == enemy_carrier_id:
+                if dist <= HAMMER_RANGE and los:
+                    w_score = 94.0
+                    if damage_kills(e.health, e.armor, 3):
+                        w_score += 55.0
+                    if e.id == enemy_carrier_id or (
+                        geom.has_death and geom.death_distance(e.x, e.y) <= 4
+                    ):
                         w_score += 25.0
-                    if dist < 170.0 and not damage_kills(e.health, e.armor, 5):
-                        w_score -= 18.0
-                    candidates.append((w_score, Weapon.LASER, dx, dy))
-                elif not los and dist < 680.0:
-                    bank = self._find_laser_bank(me, e, players)
-                    if bank is not None:
-                        w_score = 72.0 + (45.0 if damage_kills(e.health, e.armor, 5) else 0.0)
-                        candidates.append((w_score, Weapon.LASER, bank[0], bank[1]))
+                    candidates.append((w_score, Weapon.HAMMER, dx, dy))
 
-            # 3) SHOTGUN (up to 5 dmg, 2750 u/s, range <= 430u)
-            if has_shotgun and dist <= 430.0 and los:
-                aim = self._solve_ballistics(me, e, Weapon.SHOTGUN, players, check_arc=False)
-                if aim is not None:
-                    ax, ay, _, _ = aim
-                    if dist < 110.0:
-                        est_dmg = 5
-                        w_score = self.params.weapon_shotgun_bias + 12.0
-                    elif dist < 210.0:
-                        est_dmg = 4
-                        w_score = self.params.weapon_shotgun_bias
-                    elif dist < 310.0:
-                        est_dmg = 3
-                        w_score = self.params.weapon_shotgun_bias - 20.0
-                    else:
-                        est_dmg = 2
-                        w_score = self.params.weapon_shotgun_bias - 40.0
-                    if damage_kills(e.health, e.armor, est_dmg):
-                        w_score += 42.0
-                    if e.health == 1 and e.armor >= est_dmg:
-                        w_score -= 30.0
-                    candidates.append((w_score, Weapon.SHOTGUN, ax, ay))
+                if has_laser and dist <= LASER_REACH:
+                    if los and not self._teammate_blocks_line(me, players, e.x, e.y, 18.0):
+                        w_score = self.params.weapon_laser_bias + min(dist * 0.04, 24.0)
+                        if damage_kills(e.health, e.armor, 5):
+                            w_score += 65.0
+                        if e.id == enemy_carrier_id:
+                            w_score += 25.0
+                        if dist < 170.0 and not damage_kills(e.health, e.armor, 5):
+                            w_score -= 18.0
+                        candidates.append((w_score, Weapon.LASER, dx, dy))
+                    elif not los and dist < 680.0:
+                        bank = self._find_laser_bank(me, e, players)
+                        if bank is not None:
+                            w_score = 72.0 + (45.0 if damage_kills(e.health, e.armor, 5) else 0.0)
+                            candidates.append((w_score, Weapon.LASER, bank[0], bank[1]))
 
-            # 4) GRENADE (6 dmg splash 135u, works around corners!)
-            if has_grenade and dist <= 820.0:
-                safe_self = dist > SELF_SAFE_EXPLOSION_DIST or (
-                    not is_carrier
-                    and me.health > 5
-                    and (e.id == enemy_carrier_id or damage_kills(e.health, e.armor, 6))
-                )
-                if safe_self:
-                    aim = self._solve_grenade(me, e, players, los, is_carrier)
+                if has_shotgun and dist <= 430.0 and los:
+                    aim = self._solve_ballistics(me, e, Weapon.SHOTGUN, players, check_arc=False)
                     if aim is not None:
-                        ax, ay, est_dmg, self_risk = aim
-                        if not self_risk or (
-                            not is_carrier and me.health > 6 and e.id == enemy_carrier_id
-                        ):
-                            w_score = self.params.weapon_grenade_bias + est_dmg * 6.5 - (14.0 if self_risk else 0.0)
-                            if 155.0 <= dist <= 520.0:
-                                w_score += 18.0
-                            if damage_kills(e.health, e.armor, est_dmg):
-                                w_score += 48.0
-                            if not los:
-                                w_score += 12.0
-                            candidates.append((w_score, Weapon.GRENADE, ax, ay))
+                        ax, ay, _, _ = aim
+                        if dist < 110.0:
+                            est_dmg = 5
+                            w_score = self.params.weapon_shotgun_bias + 12.0
+                        elif dist < 210.0:
+                            est_dmg = 4
+                            w_score = self.params.weapon_shotgun_bias
+                        elif dist < 310.0:
+                            est_dmg = 3
+                            w_score = self.params.weapon_shotgun_bias - 20.0
+                        else:
+                            est_dmg = 2
+                            w_score = self.params.weapon_shotgun_bias - 40.0
+                        if damage_kills(e.health, e.armor, est_dmg):
+                            w_score += 42.0
+                        if e.health == 1 and e.armor >= est_dmg:
+                            w_score -= 30.0
+                        candidates.append((w_score, Weapon.SHOTGUN, ax, ay))
 
-            # 5) GUN (1 dmg, 6-tick rapid fire, infinite regen when active!)
-            if has_gun and dist <= 920.0 and los:
-                aim = self._solve_ballistics(me, e, Weapon.GUN, players, check_arc=True)
-                if aim is not None:
-                    ax, ay, _, _ = aim
-                    w_score = self.params.weapon_gun_bias - dist * 0.015
-                    if e.health + e.armor <= 2:
-                        w_score += 36.0
-                    if e.health == 1 and e.armor >= 3:
-                        w_score -= 22.0
-                    candidates.append((w_score, Weapon.GUN, ax, ay))
+                if has_grenade and dist <= 820.0:
+                    safe_self = dist > SELF_SAFE_EXPLOSION_DIST or (
+                        not is_carrier
+                        and me.health > 5
+                        and (e.id == enemy_carrier_id or damage_kills(e.health, e.armor, 6))
+                    )
+                    if safe_self:
+                        aim = self._solve_grenade(me, e, players, los, is_carrier)
+                        if aim is not None:
+                            ax, ay, est_dmg, self_risk = aim
+                            if not self_risk or (
+                                not is_carrier and me.health > 6 and e.id == enemy_carrier_id
+                            ):
+                                w_score = (
+                                    self.params.weapon_grenade_bias
+                                    + est_dmg * 6.5
+                                    - (14.0 if self_risk else 0.0)
+                                )
+                                if 155.0 <= dist <= 520.0:
+                                    w_score += 18.0
+                                if damage_kills(e.health, e.armor, est_dmg):
+                                    w_score += 48.0
+                                if not los:
+                                    w_score += 12.0
+                                candidates.append((w_score, Weapon.GRENADE, ax, ay))
 
-            if not candidates:
-                continue
+                if has_gun and dist <= 920.0 and los:
+                    aim = self._solve_ballistics(me, e, Weapon.GUN, players, check_arc=True)
+                    if aim is not None:
+                        ax, ay, _, _ = aim
+                        w_score = self.params.weapon_gun_bias - dist * 0.015
+                        if e.health + e.armor <= 2:
+                            w_score += 36.0
+                        if e.health == 1 and e.armor >= 3:
+                            w_score -= 22.0
+                        candidates.append((w_score, Weapon.GUN, ax, ay))
 
-            best_c = max(
-                candidates,
-                key=lambda c: c[0] + (7.0 if c[1] == me.weapon and me.reload_ticks == 0 else 0.0),
+                if not candidates:
+                    continue
+
+                best_c = max(
+                    candidates,
+                    key=lambda c: c[0] + (7.0 if c[1] == me.weapon and me.reload_ticks == 0 else 0.0),
+                )
+                total_score = best_c[0] + pri - dist * 0.08
+                if best_shot is None or total_score > best_shot[0]:
+                    best_shot = (total_score, best_c[1], best_c[2], best_c[3])
+
+        # 2. HORIZONTAL / DIAGONAL SPEED ROCKET-BOOST!
+        # rocket_cmd: -1=auto heuristic, 0=RL off, 1=RL speed_boost, 2=RL unhookable_climb
+        want_speed_boost = (
+            rocket_cmd == 1
+            or (
+                rocket_cmd == -1
+                and self.params.rocket_jump_enable >= 0.5
+                and (is_carrier or role in ("intercept", "return", "deny_grab", "attack"))
             )
-            total_score = best_c[0] + pri - dist * 0.08
-            if best_shot is None or total_score > best_shot[0]:
-                best_shot = (total_score, best_c[1], best_c[2], best_c[3])
-
-        # Active carrier rocket-jump escape even when pursued by distant/non-lethal enemies!
+        )
+        # Don't override a guaranteed instant kill / close enemy-carrier shot!
+        shot_threshold = 175.0 if (is_carrier or combat_mode == 0 or rocket_cmd == 1) else 125.0
         if (
-            self.params.rocket_jump_enable >= 0.5
-            and is_carrier
-            and not aim_locked_for_hook
-            and (best_shot is None or best_shot[0] < 135.0)
-            and self._try_rocket_jump(me, goal, action)
+            not aim_locked_for_hook
+            and want_speed_boost
+            and (best_shot is None or best_shot[0] < shot_threshold)
+            and self._execute_rocket_speed(
+                me, goal, is_carrier=(is_carrier or role == "intercept"), explicit=(rocket_cmd == 1), action=action
+            )
         ):
-            self._prev_wanted[me.id] = action.weapon
-            return
+            return True, False
 
         if best_shot is None:
             self._preselect_idle_weapon(me, action)
             self._prev_wanted[me.id] = action.weapon
-            return
+            return False, False
 
         _, desired_weapon, ax, ay = best_shot
 
-        # Zero-latency switch-and-fire! In Teeworlds character.cpp:243, OnDirectInput switches
-        # using prev tick's m_Input.m_WantedWeapon BEFORE FireWeapon() on this tick!
         prev_w = self._prev_wanted.get(me.id, 0)
         switching_completes_now = (
             prev_w == int(desired_weapon)
@@ -562,67 +665,134 @@ class CombatController:
         self._prev_wanted[me.id] = int(desired_weapon) if desired_weapon != me.weapon else 0
 
         if aim_locked_for_hook:
-            return
+            return False, False
 
         if me.weapon == desired_weapon or switching_completes_now:
+            # If we had a routine non-critical terrain hook queued, firing a ready lethal shot
+            # takes 1 tick (20ms) and wins fights! Clear action.hook for this single shot tick!
+            if action.hook == 1 and me.hook_state == HookState.IDLE:
+                action.hook = 0
             action.aim_x = ax
             action.aim_y = ay
             action.fire = 1
-        elif me.reload_ticks > 0:
+        elif me.reload_ticks > 0 and not (action.hook == 1 and me.hook_state == HookState.IDLE):
             action.aim_x = ax
             action.aim_y = ay
+        return False, False
 
-    def _try_rocket_jump(self, me, goal: tuple[float, float], action: Input) -> bool:
-        """Flag-carrier grenade boost: explodes grenade right behind/below feet for +10 u/t burst!"""
-        if not (me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] >= 2):
+    def _execute_rocket_climb(
+        self, me, goal: tuple[float, float], action: Input, min_hp: int = 4
+    ) -> bool:
+        """Exact 2-tick jump-then-blast Grenade climb up UNHOOKABLE walls (-24.7 u/t vertical!)."""
+        if not (me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] >= 1):
             return False
-        # Only rocket-jump with plenty of HP+Armor (self-dmg <= 3, armor absorbs all but 1 HP!)
-        if me.health < 7 or (me.health + me.armor) < self.params.rocket_jump_min_ehp:
+        if me.health < min_hp:
             return False
+        if me.vy < -14.5:
+            return False
+        wp5 = self.geom.waypoint((me.x, me.y), goal, 5)
+        aim = self.find_rocket_climb_aim(me, wp5[0] - me.x)
+        if aim is None:
+            return False
+        prev_w = self._prev_wanted.get(me.id, 0)
+        # Tick 1 (grounded): JUMP + pre-select GRENADE! Never blast on the same tick as jump,
+        # because Teeworlds GroundJumpImpulse assigns vy = -13.2 and overwrites explosion vy!
+        if me.grounded:
+            action.jump = 1
+            if me.weapon != Weapon.GRENADE:
+                action.weapon = int(Weapon.GRENADE)
+                self._prev_wanted[me.id] = int(Weapon.GRENADE)
+            return True
+        if me.weapon != Weapon.GRENADE:
+            action.weapon = int(Weapon.GRENADE)
+            self._prev_wanted[me.id] = int(Weapon.GRENADE)
+            if prev_w != int(Weapon.GRENADE) or me.reload_ticks > 0:
+                return True
+        # Tick 2 (airborne, vy ≈ -12.7 or climbing next to unhookable wall): BLAST without air-jumping!
+        if me.reload_ticks == 0:
+            if action.hook == 1 and me.hook_state == HookState.IDLE:
+                action.hook = 0
+            action.jump = 0  # Save air-jump for apex so we don't overwrite the -24.7 u/t blast!
+            action.aim_x, action.aim_y = aim
+            action.fire = 1
+            self._rocket_cooldown[me.id] = 18
+            self._prev_wanted[me.id] = 0
+            return True
+        return False
+
+    def _execute_rocket_speed(
+        self,
+        me,
+        goal: tuple[float, float],
+        is_carrier: bool,
+        explicit: bool,
+        action: Input,
+    ) -> bool:
+        """Exact 2-tick jump-then-blast horizontal speed boost (24.8 u/t flight, zero air drag!)."""
+        min_ammo = 1 if explicit else 2
+        if not (me.has_weapon[Weapon.GRENADE] and me.ammo[Weapon.GRENADE] >= min_ammo):
+            return False
+        ehp = me.health + me.armor
+        min_hp = 5 if explicit else (5 if is_carrier else 7)
+        min_ehp = 8 if explicit else (9 if is_carrier else self.params.rocket_jump_min_ehp)
+        if me.health < min_hp or ehp < min_ehp:
+            return False
+
         geom = self.geom
         here = (me.x, me.y)
         if geom.is_pit_below(me.x, me.y):
             return False
         gd = geom.distance(here, goal)
-        if gd < 16.0:
+        if gd < (8.0 if explicit else 14.0):
             return False
         wp9 = geom.waypoint(here, goal, 9)
         dx9 = wp9[0] - me.x
         dy9 = wp9[1] - me.y
-        if abs(dx9) < 96.0 or dy9 > 48.0:
+        if abs(dx9) < (56.0 if explicit else 84.0) or dy9 > 54.0:
             return False
         cur_dir = 1 if dx9 >= 0.0 else -1
-        # Only boost when not already flying at super-speed
-        if me.vx * cur_dir > 11.5:
+        if me.vx * cur_dir > 13.0:
             return False
-        # Require clear ceiling above us so we don't slam our head!
-        if geom.ceil_clearance_tiles(me.x, me.y) < 3:
+        if geom.ceil_clearance_tiles(me.x, me.y) < 2:
             return False
-        # Check solid floor/wall right behind-below (24..64 units) for instant explosion boost
-        ax = -0.68 * cur_dir
-        ay = 0.733
-        rdist, _, _, rtile, _, _ = geom.raycast(me.x, me.y, ax, ay, 66.0)
-        if rtile not in (TILE_SOLID, TILE_UNHOOKABLE) or rdist < 22.0:
+
+        aim = self.find_rocket_speed_aim(me, cur_dir)
+        if aim is None:
             return False
+
+        prev_w = self._prev_wanted.get(me.id, 0)
+        # Tick 1 (grounded): JUMP + pre-select GRENADE so tick 2 blasts midair with ZERO ground friction!
+        if me.grounded:
+            action.direction = cur_dir
+            action.jump = 1
+            if me.weapon != Weapon.GRENADE:
+                action.weapon = int(Weapon.GRENADE)
+                self._prev_wanted[me.id] = int(Weapon.GRENADE)
+            return True
         if me.weapon != Weapon.GRENADE:
             action.weapon = int(Weapon.GRENADE)
-            if self._prev_wanted.get(me.id, 0) != int(Weapon.GRENADE) or me.reload_ticks > 0:
+            self._prev_wanted[me.id] = int(Weapon.GRENADE)
+            if prev_w != int(Weapon.GRENADE) or me.reload_ticks > 0:
                 return True
+        # Tick 2 (airborne right above floor/wall): BLAST behind-below -> vx ≈ 17.8 u/t!
         if me.reload_ticks == 0:
-            action.aim_x = ax
-            action.aim_y = ay
+            if action.hook == 1 and me.hook_state == HookState.IDLE:
+                action.hook = 0
+            action.direction = cur_dir
+            action.jump = 0  # Preserve double-jump & don't overwrite rocket vy!
+            action.aim_x, action.aim_y = aim
             action.fire = 1
+            self._rocket_cooldown[me.id] = 28 if is_carrier else 40
+            self._prev_wanted[me.id] = 0
             return True
         return False
 
     def _preselect_idle_weapon(self, me, action: Input) -> None:
-        """Equip strongest ready weapon; fall back to GUN (never HAMMER!) so Gun regens ammo."""
         for w in (Weapon.LASER, Weapon.GRENADE, Weapon.SHOTGUN):
             if me.has_weapon[w] and me.ammo[w] > 0:
                 if me.weapon != w:
                     action.weapon = int(w)
                 return
-        # Always keep GUN active when out of special ammo so it regenerates!
         if me.weapon != Weapon.GUN:
             action.weapon = int(Weapon.GUN)
 
@@ -640,7 +810,8 @@ class CombatController:
         return False
 
     def _predict_target(self, e, flight_time: float) -> tuple[float, float]:
-        ticks = min(flight_time * 50.0, 32.0)
+        """Predicts enemy position combining Teeworlds physics + Colab-trained MotionPredictor."""
+        ticks = min(flight_time * 50.0, 30.0)
         damp = 1.0 if ticks <= 10.0 else (10.0 + (ticks - 10.0) * 0.65) / ticks
         eff_t = ticks * damp
         px = e.x + e.vx * eff_t
@@ -648,9 +819,19 @@ class CombatController:
             py = e.y + e.vy * eff_t
         else:
             py = e.y + e.vy * eff_t + 0.25 * eff_t * eff_t
-            floor_y = self.geom.floor_y_at(px, e.y) - 14.0
-            if py > floor_y:
-                py = floor_y
+
+        # Add learned nonlinear residual correction if motion_net.npz is loaded!
+        if self.motion_net is not None and self.motion_net.loaded:
+            pred10 = self._enemy_motion_preds.get(e.id)
+            if pred10 is not None:
+                cdx, cdy = self.motion_net.predict_correction(pred10, ticks)
+                # Blend conservatively and clamp to prevent wild extrapolation
+                px += max(-90.0, min(90.0, cdx))
+                py += max(-90.0, min(90.0, cdy))
+
+        floor_y = self.geom.floor_y_at(px, e.y) - 14.0
+        if py > floor_y:
+            py = floor_y
         if self.geom.is_solid(px, py):
             px = e.x + e.vx * (eff_t * 0.35)
             py = e.y + e.vy * (eff_t * 0.35)

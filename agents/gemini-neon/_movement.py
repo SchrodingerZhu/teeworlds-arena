@@ -1,5 +1,5 @@
-"""Pro-grade Teeworlds 0.7.5 movement: hook-slinging, overhang climbing, Tarzan pit-crossing,
-zero-latency double-jump, combat micro-strafing, and stall-free navigation."""
+"""Pro-grade Teeworlds 0.7.5 movement: hook-slinging, overhang climbing, edge-drop Tarzan
+hook-swinging (ctf5/ctf6), unhookable-wall rocket-climb detection, and stall-free navigation."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ GRAVITY = 0.5
 CLIMB_OFFSETS = (0.0, 0.18, -0.18, 0.38, -0.38, 0.62, -0.62, 0.90, -0.90)
 SLING_ANGLES_RIGHT = (-0.92, -0.74, -0.58, -0.44, -0.32, -0.20, -0.10)
 PIT_CROSS_ANGLES_RIGHT = (-1.15, -0.92, -0.72, -0.52, -0.34, -0.18, -1.40)
+EDGE_SWING_ANGLES_RIGHT = (-0.98, -0.76, -0.56, -0.38, -0.22, -1.22, -1.45)
 PIT_SAVE_ANGLES = (
     -1.57,
     -1.35,
@@ -51,7 +52,7 @@ class PlayerMoveMemory:
 
 
 class MovementController:
-    """High-speed Teeworlds movement controller with terrain hooking and hazard recovery."""
+    """High-speed Teeworlds movement controller with hook-slinging, edge-drop swings, & climb assist."""
 
     def __init__(self, geom: MapGeometry, params: Params):
         self.geom = geom
@@ -87,6 +88,11 @@ class MovementController:
             m.sling_cooldown = 0
             m.unstuck_ticks = 0
 
+    def sync_jump(self, pid: int, jump_val: int) -> None:
+        m = self.mem.get(pid)
+        if m is not None:
+            m.prev_jump = jump_val
+
     def compute(
         self,
         state,
@@ -98,8 +104,14 @@ class MovementController:
         dodge_jump: bool,
         allow_terrain_hook: bool,
         goal_is_flag: bool,
+        edge_escape_mode: bool,
+        move_style: int,
         action: Input,
-    ) -> tuple[bool, bool]:
+    ) -> tuple[bool, bool, bool, bool]:
+        """Fills direction, jump, terrain hook.
+
+        Returns (launched_terrain_hook, emergency_pit, want_rocket_climb, hook_is_critical).
+        """
         geom = self.geom
         mem = self._get_mem(me.id, me, state.tick)
         if mem.sling_cooldown > 0:
@@ -153,25 +165,44 @@ class MovementController:
         # Movement regime classification
         want_drop = dy2 > 22.0 or (dy5 > 48.0 and dy2 > 8.0)
 
-        # Distinguish safe high-altitude drop over pit vs Tarzan pit-crossing vs imminent death!
+        # Distinguish safe high-altitude edge-drop / Tarzan swing vs genuine imminent death!
         pit_now = geom.is_pit_below(me.x, me.y)
         death_clearance = (geom.floor_y_at(me.x, me.y) - me.y) if pit_now else 9999.0
         pit_ahead = self._predicts_death_pit(me.x, me.y, me.vx, me.vy)
-        # Only engage Tarzan pit-crossing when actually down near pit height OR falling fast without wanting to drop!
-        crossing_pit = (
-            pit_now
+
+        # In edge_escape_mode (e.g., dropping down ctf5 cliff edge to hook-swing underneath chasers),
+        # treat high airspace (>240px above death) with reachable solid rock as a Tarzan swing highway!
+        can_solid_hook_now = (not pit_now) or geom.solid_hook_reachable(me.x, me.y, 355.0)
+        active_edge_swing = (
+            (edge_escape_mode or move_style == 1)
+            and pit_now
             and not me.grounded
-            and (death_clearance < 340.0 or (not want_drop and me.vy > 2.5))
+            and death_clearance >= 240.0
+            and can_solid_hook_now
+            and not (want_drop and death_clearance > 380.0 and me.vy < 5.5)
         )
-        emergency_pit = pit_ahead or (
-            pit_now
-            and not me.grounded
-            and (death_clearance < 165.0 or (me.vy > 6.5 and death_clearance < 270.0))
+        crossing_pit = (
+            active_edge_swing
+            or (
+                pit_now
+                and not me.grounded
+                and (death_clearance < 340.0 or (not want_drop and me.vy > 2.5))
+            )
+        )
+        emergency_pit = (
+            (pit_ahead and death_clearance < 270.0)
+            or (
+                pit_now
+                and not me.grounded
+                and (
+                    death_clearance < 205.0
+                    or (me.vy > 6.5 and death_clearance < 310.0)
+                    or (not can_solid_hook_now and me.vy > 1.0 and death_clearance < 420.0)
+                )
+            )
         )
 
         ceil_clear = geom.ceil_clearance_tiles(me.x, me.y)
-        # If under a roof/platform and the immediate path (wp2) goes sideways to clear it,
-        # walk out from under the overhang BEFORE jumping/hooking upward!
         clearing_roof = (
             bool(me.grounded)
             and ceil_clear <= 2
@@ -191,7 +222,6 @@ class MovementController:
         # Base horizontal direction
         combat_weave_jump = False
         if euclid_goal < 24.0:
-            # Combat micro-strafing when holding position under fire (never stand still as a target!)
             direction = 0
             if not goal_is_flag and enemies:
                 near_vis = any(
@@ -202,7 +232,6 @@ class MovementController:
                 if near_vis:
                     phase = (state.tick // 18 + me.id) % 2
                     cand_dir = 1 if phase == 0 else -1
-                    # Stay within 64u of goal and away from pits
                     if (
                         abs((me.x + cand_dir * 28.0) - goal[0]) < 64.0
                         and not geom.is_pit_below(me.x + cand_dir * 38.0, me.y)
@@ -217,6 +246,7 @@ class MovementController:
         else:
             direction = (dx2 > 5.0) - (dx2 < -5.0)
 
+        # Preserve high speed in air along travel direction (zero air friction!)
         if direction == 0 and not me.grounded and abs(dx9) > 48.0 and not want_drop:
             if (dx9 > 0.0 and me.vx > 5.5) or (dx9 < 0.0 and me.vx < -5.5):
                 direction = 1 if dx9 > 0.0 else -1
@@ -238,7 +268,7 @@ class MovementController:
         action.direction = direction
 
         # ------------------------------------------------------------------
-        # JUMP & DOUBLE-JUMP CONTROL
+        # JUMP & DOUBLE-JUMP CONTROL (zero-latency via prev_jump)
         # ------------------------------------------------------------------
         want_jump = False
         if emergency_pit:
@@ -256,13 +286,15 @@ class MovementController:
             )
             pit_in_front = (
                 geom.has_death
+                and not edge_escape_mode
                 and direction != 0
                 and me.grounded
                 and geom.is_pit_below(me.x + direction * 44.0, me.y + 12.0)
                 and dy5 <= 40.0
             )
             gap_in_front = (
-                direction != 0
+                not edge_escape_mode
+                and direction != 0
                 and me.grounded
                 and not geom.is_solid(me.x + direction * 36.0, me.y + 34.0)
                 and dy5 <= 16.0
@@ -309,9 +341,11 @@ class MovementController:
         action.aim_y = wp9[1] - me.y
 
         # ------------------------------------------------------------------
-        # TERRAIN HOOK CONTROL
+        # TERRAIN HOOK CONTROL + UNHOOKABLE WALL DETECTION
         # ------------------------------------------------------------------
         launched_terrain_hook = False
+        hook_is_critical = False
+        want_rocket_climb = False
         h_state = me.hook_state
 
         if h_state == HookState.ATTACHED and me.hooked_player >= 0:
@@ -320,6 +354,9 @@ class MovementController:
             action.hook = 0
             mem.hook_attach_ticks = 0
             mem.hook_stall_ticks = 0
+            # Just bounced off an UNHOOKABLE wall while climbing -> signal rocket climb!
+            if need_climb and geom.is_unhookable_near(me.x, me.y):
+                want_rocket_climb = True
         elif h_state == HookState.FLYING:
             action.hook = 1
             mem.hook_attach_ticks = 0
@@ -353,6 +390,14 @@ class MovementController:
                 mem.sling_cooldown = 12
             elif emergency_pit:
                 keep_hook = hy < 15.0 and hd > 44.0 and mem.hook_attach_ticks < 45
+            elif active_edge_swing:
+                # High-speed Tarzan edge-swing: pull to top speed then slingshot to next cliff anchor!
+                keep_hook = (
+                    hd > 56.0
+                    and (align > 0.14 or hy < -40.0)
+                    and (vel_along < 14.5 or align > 0.45)
+                    and mem.hook_attach_ticks < 24
+                )
             elif crossing_pit:
                 keep_hook = hd > 54.0 and align > 0.15 and mem.hook_attach_ticks < 28
             elif want_drop:
@@ -386,8 +431,11 @@ class MovementController:
                 anchor = None
                 if emergency_pit:
                     anchor = self._find_pit_recovery_anchor(me, players, dx9)
+                elif active_edge_swing:
+                    ref_dx = dx5 if abs(dx9) < 64.0 else dx9
+                    cur_dir = 1 if ref_dx >= 0.0 else -1
+                    anchor = self._find_edge_swing_anchor(me, players, wp9, cur_dir)
                 elif crossing_pit and (me.vy > -0.5 or death_clearance < 250.0):
-                    # Use wp2/wp5 horizontal direction when wp9 is directly above an island!
                     ref_dx = dx5 if abs(dx9) < 64.0 else dx9
                     cur_dir = 1 if ref_dx >= 0.0 else -1
                     anchor = self._find_pit_crossing_anchor(me, players, wp9, cur_dir)
@@ -395,6 +443,10 @@ class MovementController:
                     anchor = self._find_climb_anchor(
                         me, players, wp5, wp9, under_overhang, ceil_clear
                     )
+                    # NO hookable solid anchor found while needing a steep climb (e.g., UNHOOKABLE
+                    # walls on ctf5 or tall smooth shaft!) -> trigger UNHOOKABLE ROCKET-CLIMB!
+                    if anchor is None and need_climb and (dy5 < -42.0 or dy9 < -68.0) and me.vy > -8.5:
+                        want_rocket_climb = True
                 elif (
                     not want_drop
                     and mem.sling_cooldown == 0
@@ -412,9 +464,26 @@ class MovementController:
                     action.aim_x, action.aim_y = anchor
                     action.hook = 1
                     launched_terrain_hook = True
+                    hook_is_critical = (
+                        emergency_pit
+                        or active_edge_swing
+                        or crossing_pit
+                        or (need_climb and not me.grounded and bool(me.air_jump_used))
+                    )
+
+        # Also flag rocket-climb if explicitly near an UNHOOKABLE wall while climbing slowly
+        if (
+            not want_rocket_climb
+            and need_climb
+            and geom.is_unhookable_near(me.x, me.y)
+            and (dy5 < -46.0 or dy9 < -72.0)
+            and me.hook_state != HookState.ATTACHED
+            and me.vy > -6.0
+        ):
+            want_rocket_climb = True
 
         mem.prev_jump = action.jump
-        return launched_terrain_hook, emergency_pit
+        return launched_terrain_hook, emergency_pit, want_rocket_climb, hook_is_critical
 
     def _predicts_death_pit(self, x: float, y: float, vx: float, vy: float) -> bool:
         geom = self.geom
@@ -457,6 +526,30 @@ class MovementController:
             if 0.05 < t < 0.98 and d2 < 961.0:
                 return True
         return False
+
+    def _find_edge_swing_anchor(
+        self, me, players, wp9: tuple[float, float], cur_dir: int
+    ) -> tuple[float, float] | None:
+        """Hooks forward-upward SOLID cliff undersides for fast under-edge Tarzan escapes."""
+        geom = self.geom
+        best = None
+        best_score = -1e9
+        for raw_ang in EDGE_SWING_ANGLES_RIGHT:
+            dx = math.cos(raw_ang) * cur_dir
+            dy = math.sin(raw_ang)
+            dist, hx, hy, tile, nx, ny = geom.raycast(me.x, me.y, dx, dy, HOOK_MAX_RANGE)
+            if tile != TILE_SOLID or dist < 72.0:
+                continue
+            if self._teammate_on_hook_ray(me, players, hx, hy):
+                continue
+            # Strongly favor long forward cliff-underside anchors for maximum Tarzan momentum!
+            score = (dx * cur_dir) * 62.0 - dy * 30.0 + (dist / HOOK_MAX_RANGE) * 24.0
+            if ny > 0.5:
+                score += 12.0  # Ceiling/cliff underside
+            if score > best_score:
+                best_score = score
+                best = (dx, dy)
+        return best
 
     def _find_pit_crossing_anchor(
         self, me, players, wp9: tuple[float, float], cur_dir: int
