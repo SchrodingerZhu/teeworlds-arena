@@ -3,7 +3,7 @@
 import math
 
 from arena import Context, FlagStatus, HookState, Input, PickupType, State, Tile, Weapon
-
+from relay_motion import HORIZON, Motion
 
 WEAPONS = {
     PickupType.SHOTGUN: Weapon.SHOTGUN,
@@ -23,7 +23,7 @@ def pos(obj):
     return obj.x, obj.y
 
 
-def aim(me, target, weapon):
+def aim(me, target, weapon, motion):
     dx, dy = target.x - me.x, target.y - me.y
     if weapon not in BALLISTICS:
         return dx, dy
@@ -32,22 +32,29 @@ def aim(me, target, weapon):
     for _ in range(3):
         # Projectiles start 21 units in front of the shooter.
         travel = max(0, math.hypot(x, y) - 21)
-        ticks = min(travel / speed, 18)
-        x = dx + target.vx * ticks
-        y = dy + target.vy * ticks - drop * travel**2
-        if not target.grounded:
-            y += 0.25 * ticks**2
+        # The hit test sweeps a segment each tick. Aim at its midpoint.
+        ticks = min(max(travel / speed - 0.5, 0), HORIZON)
+        if ticks < 2:
+            mx, my = target.vx * ticks, target.vy * ticks
+        else:
+            mx, my = motion.displacement(target, ticks)
+        x = dx + mx
+        y = dy + my - drop * travel**2
     return x, y
 
 
-def weapon_for(me, distance):
+def weapon_for(me, distance, target):
     ammo = me.ammo
     if me.weapon == Weapon.NINJA:
         return Weapon.NINJA
     if ammo[Weapon.SHOTGUN] and distance < 180:
         return Weapon.SHOTGUN
-    if distance < 61:
-        return Weapon.HAMMER
+    if distance < 120:
+        # Start switching before a fast opponent enters hammer range.
+        dx = target.x - me.x + 2.5 * (target.vx - me.vx)
+        dy = target.y - me.y + 2.5 * (target.vy - me.vy)
+        if distance < 62 or math.hypot(dx, dy) < 62:
+            return Weapon.HAMMER
     if ammo[Weapon.LASER] and distance < 790:
         return Weapon.LASER
     if ammo[Weapon.GRENADE] and 70 < distance < 450:
@@ -57,19 +64,44 @@ def weapon_for(me, distance):
     return Weapon.GUN
 
 
+def dodge(me, shots):
+    """Jump when a crossing projectile would hit us on our current course."""
+    if (me.air_jump_used and not me.grounded) or me.vy < -5:
+        return False
+    for shot in shots:
+        x, y = shot.x - me.x, shot.y - me.y
+        vx, vy = shot.vx - me.vx, shot.vy - me.vy
+        # Time to closest approach under constant relative velocity.
+        t = -(x * vx + y * vy) / max(1, vx * vx + vy * vy)
+        if not 2.4 < t < 10:
+            continue
+        dx = x + vx * t
+        drop = 0.28 if shot.weapon == Weapon.GRENADE else 0.24
+        dy = y + vy * t + drop * t * (t - 1)
+        if not me.grounded:
+            dy -= 0.25 * t * (t + 1)
+        if abs(dx) < 35 and -28 < dy < 42 and dy + (me.vy + 12) * (t - 1) > 35:
+            return True
+    return False
+
+
 class Agent:
     def __init__(self, context: Context):
         self.context = context
+        self.small_team = context.team_size <= 2
         self.map = context.map
+        self.motion = Motion(self.map)
         self.tiles = self.map.tiles.tolist()
 
     def act(self, state: State) -> list[Input]:
         players = state.players
+        self.motion.observe(players)
         allies = [players[i] for i in self.context.players if players[i].alive]
         enemies = [players[i] for i in self.context.enemies if players[i].alive]
         own, other = state.flags[self.context.team], state.flags[1 - self.context.team]
         goals = self.assign(allies, enemies, own, other)
         pickups = [p for p in state.pickups if p.available]
+        shots = [s for s in state.projectiles if s.team != self.context.team]
         actions = []
         for i in self.context.players:
             me = players[i]
@@ -79,7 +111,8 @@ class Agent:
             goal = goals[i]
             if other.status == FlagStatus.AT_STAND:
                 goal = self.resupply(me, goal, pickups)
-            actions.append(self.control(me, goal, enemies, own.carrier, i == other.carrier, state.tick))
+            carrying = i == other.carrier
+            actions.append(self.control(me, goal, enemies, shots, own.carrier, carrying, state.tick))
         return actions
 
     def assign(self, allies, enemies, own, other):
@@ -114,20 +147,21 @@ class Agent:
     def resupply(self, me, goal, pickups):
         here = pos(me)
         direct = self.map.distance(here, goal)
-        if direct <= 4:
+        # Small teams have little cover for detours near the objective.
+        if direct <= (9 if self.small_team else 4):
             return goal
         best, choice = 0, None
         for pickup in pickups:
             point = pos(pickup)
-            if math.dist(here, point) > 430:
+            if math.dist(here, point) > 550:
                 continue
             kind = pickup.type
             if kind == PickupType.HEALTH:
-                value = 10 if me.health < 9 else 0
+                value = 20 if me.health < 10 else 0
             elif kind == PickupType.ARMOR:
-                value = 8 if me.armor < 9 else 0
+                value = 20 if me.armor < 10 else 0
             elif kind in WEAPONS:
-                value = 15 if me.ammo[WEAPONS[kind]] < 2 else 0
+                value = 14 if me.ammo[WEAPONS[kind]] < 2 else 0
             elif kind == PickupType.NINJA:
                 value = 8
             else:
@@ -147,15 +181,17 @@ class Agent:
 
     def choose_target(self, here, enemies, thief):
         # Prefer finishing a wounded opponent or stopping the flag thief.
+        # With more teammates in range, focus fire on wounded targets sooner.
+        health_weight = 18 if self.small_team else 27
         best, target = math.inf, None
         for enemy in enemies:
             distance = math.dist(here, pos(enemy))
-            cost = distance + 9 * (enemy.health + enemy.armor) - 180 * (enemy.id == thief)
-            if cost < best and distance < 850 and self.map.line_of_sight(here, pos(enemy)):
+            cost = distance + health_weight * (enemy.health + enemy.armor) - 180 * (enemy.id == thief)
+            if cost < best and distance < 1150 and self.map.line_of_sight(here, pos(enemy)):
                 best, target = cost, enemy
         return target
 
-    def control(self, me, goal, enemies, thief, carrying, tick) -> Input:
+    def control(self, me, goal, enemies, shots, thief, carrying, tick) -> Input:
         here = pos(me)
         near = self.map.waypoint(here, goal, 2)
         far = self.map.waypoint(here, goal, 6)
@@ -168,16 +204,20 @@ class Agent:
         if climbing and (me.grounded or (not me.air_jump_used and me.vy > -2)):
             action.jump = tick % 2
 
+        if not climbing and dodge(me, shots):
+            action.jump = 1
+
         target = self.choose_target(here, enemies, thief)
-        distance = math.inf
+        distance = math.dist(here, pos(target)) if target else math.inf
         if target:
-            distance = math.dist(here, pos(target))
-            action.weapon = weapon_for(me, distance)
-            action.aim_x, action.aim_y = aim(me, target, action.weapon)
-            action.fire = me.reload_ticks == 0 and me.ammo[action.weapon] != 0
+            self.attack(me, target, distance, action)
+        else:
+            # The gun replenishes ammunition while equipped.
+            action.weapon = Weapon.GUN
 
         # Only the launch tick of the hook needs our aim. Keep shooting in flight.
-        can_pull = not climbing and not carrying
+        # In a crowd, save the hook for the last stretch to the flag.
+        can_pull = not climbing and not carrying and (self.small_team or self.map.distance(here, goal) > 9)
         if me.hook_state == HookState.FLYING:
             action.hook = 1
         elif me.hook_state == HookState.ATTACHED:
@@ -195,13 +235,30 @@ class Agent:
                 if not action.fire:
                     action.aim_x = target.x - me.x + target.vx * distance / 80
                     action.aim_y = target.y - me.y + target.vy * distance / 80
-            elif (climbing and me.vy > -9) or (abs(fx) > 110 and abs(me.vx) < 11 and dy < 20):
+            elif (climbing and me.vy > -9) or (abs(fx) > 110 and abs(me.vx) < 14 and dy < 20):
+                # Give a ready shot priority unless the hook is our only way up.
+                if action.fire and not (climbing and not me.grounded and me.air_jump_used):
+                    return action
                 anchor = self.anchor(me, dx if climbing else fx, fy, climbing)
                 if anchor:
                     action.hook = 1
                     action.fire = 0
                     action.aim_x, action.aim_y = anchor
         return action
+
+    def attack(self, me, target, distance, action):
+        weapon = weapon_for(me, distance, target)
+        action.weapon = weapon
+        if me.reload_ticks or not me.ammo[weapon]:
+            return
+        if weapon == Weapon.HAMMER:
+            # At contact range both the gun and hammer can use the same aim.
+            if distance > 62 or me.weapon not in (Weapon.HAMMER, Weapon.GUN):
+                return
+        elif me.weapon != weapon:
+            return
+        action.fire = 1
+        action.aim_x, action.aim_y = aim(me, target, weapon, self.motion)
 
     def anchor(self, me, dx, dy, climbing):
         """Probe outward from the route heading for a hookable surface."""
