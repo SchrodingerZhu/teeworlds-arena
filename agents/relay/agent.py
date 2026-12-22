@@ -109,7 +109,10 @@ class Agent:
                 actions.append(Input())
                 continue
             goal = goals[i]
-            if other.status == FlagStatus.AT_STAND:
+            # In large teams, keep half the players pushing through crowded lanes.
+            slot = i % self.context.team_size
+            rush = self.context.team_size >= 6 and slot < self.context.team_size // 2
+            if other.status == FlagStatus.AT_STAND and not rush:
                 goal = self.resupply(me, goal, pickups)
             carrying = i == other.carrier
             actions.append(self.control(me, goal, enemies, shots, own.carrier, carrying, state.tick))

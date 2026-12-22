@@ -13,6 +13,7 @@ nix develop --command python -m pytest -q tests agents/relay
 - Attack together until an opponent approaches home. Send the closest players by path distance to intercept. Reassign them as players die and respawn.
 - When a teammate takes the flag, aim eight tiles ahead of the carrier to clear the way. If both flags are out, send the escorts to recover our flag. A solo carrier handles recovery in a duel.
 - Reserve each pickup for one player per tick. In duels and pairs, stop detouring earlier. In larger teams, give wounded opponents more priority and keep the hook free near the goal.
+- On teams of six or more, half the team skips pickup detours to keep pressure on crowded routes.
 - Use a short waypoint for steering and a longer one for jumps and hooks. Estimate incoming projectile paths to time dodges. Once the hook launches, aim independently for the next shot.
 
 ## Shot prediction
