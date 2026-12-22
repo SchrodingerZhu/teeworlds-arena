@@ -12,6 +12,7 @@
 #include <game/server/player.h>
 
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
 
@@ -113,6 +114,21 @@ public:
 	bool GetHashAndSize(const char *, int, SHA256_DIGEST *, unsigned *, unsigned *) override { return false; }
 };
 
+class CMemoryStorage : public CDataStorage
+{
+	const std::vector<char> &m_File;
+
+public:
+	explicit CMemoryStorage(const std::vector<char> &File) : CDataStorage("", nullptr), m_File(File) {}
+
+	IOHANDLE OpenFile(const char *, int Flags, int, char *, int, FCheckCallback, const void *) override
+	{
+		if(Flags != IOFLAG_READ)
+			return 0;
+		return (IOHANDLE)fmemopen(const_cast<char *>(m_File.data()), m_File.size(), "rb");
+	}
+};
+
 const char *const BODIES[] = {"kitty", "bear", "fox", "koala", "piglet", "raccoon", "mouse", "standard"};
 
 }
@@ -120,6 +136,11 @@ const char *const BODIES[] = {"kitty", "bear", "fox", "koala", "piglet", "raccoo
 IStorage *CreateDataStorage(const char *data_dir, const char *run_dir)
 {
 	return new CDataStorage(data_dir, run_dir);
+}
+
+IStorage *CreateMemoryStorage(const std::vector<char> &File)
+{
+	return new CMemoryStorage(File);
 }
 
 int CArenaAccess::PlayerIndex(int ClientID) const

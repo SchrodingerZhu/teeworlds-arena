@@ -211,7 +211,8 @@ ArenaMap *arena_map_load(const char *data_dir, const char *name)
 	pKernel->RegisterInterface(pStorage.get());
 	pKernel->RegisterInterface(static_cast<IEngineMap *>(pEngineMap.get()));
 	pKernel->RegisterInterface(static_cast<IMap *>(pEngineMap.get()));
-	if(!pEngineMap->Load(("maps/" + std::string(name) + ".map").c_str()))
+	std::string Path = "maps/" + std::string(name) + ".map";
+	if(!pEngineMap->Load(Path.c_str()))
 		return nullptr;
 
 	CLayers Layers;
@@ -220,8 +221,12 @@ ArenaMap *arena_map_load(const char *data_dir, const char *name)
 	Collision.Init(&Layers);
 
 	ArenaMap *pMap = new ArenaMap;
-	pMap->m_DataDir = data_dir;
 	pMap->m_Name = name;
+	void *pFile;
+	unsigned FileSize;
+	pStorage->ReadFile(Path.c_str(), IStorage::TYPE_ALL, &pFile, &FileSize);
+	pMap->m_File.assign((char *)pFile, (char *)pFile + FileSize);
+	mem_free(pFile);
 	pMap->m_Width = Collision.GetWidth();
 	pMap->m_Height = Collision.GetHeight();
 	pMap->m_Tiles.resize(pMap->m_Width * pMap->m_Height);

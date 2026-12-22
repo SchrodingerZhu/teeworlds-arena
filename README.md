@@ -19,6 +19,8 @@ nix run . -- match scripted template --map ctf1,ctf3 --games 4
 nix run . -- tournament scripted template
 ```
 
+In DDNet, you follow one player at first. Click to change to the free view. Use `+` and `-` on the numeric keypad to zoom.
+
 To join a live match from a different computer, start DDNet with `DDNet 'connect tw-0.7+udp://<address>:8303'`. Add `--record` to save demos in `runs/live/demos`.
 
 ## Agents

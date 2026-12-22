@@ -48,7 +48,7 @@ ArenaMatch::ArenaMatch(ArenaMap *pMap, int TeamSize, uint64_t Seed, int MaxTicks
 	m_RandomState(Seed),
 	m_pKernel(IKernel::Create()),
 	m_pServer(new COfflineServer),
-	m_pStorage(CreateDataStorage(pMap->m_DataDir.c_str(), nullptr)),
+	m_pStorage(CreateMemoryStorage(pMap->m_File)),
 	m_pConfig(CreateConfigManager()),
 	m_pConsole(CreateConsole(CFGFLAG_SERVER)),
 	m_pEngineMap(CreateEngineMap()),
@@ -74,7 +74,7 @@ ArenaMatch::ArenaMatch(ArenaMap *pMap, int TeamSize, uint64_t Seed, int MaxTicks
 
 	uint64_t Saved = g_RandomState;
 	g_RandomState = m_RandomState;
-	m_pEngineMap->Load(("maps/" + pMap->m_Name + ".map").c_str());
+	dbg_assert(m_pEngineMap->Load(pMap->m_Name.c_str()), "cannot load map");
 	m_pGameServer->OnInit();
 
 	m_Access.m_pGame = static_cast<CGameContext *>(m_pGameServer.get());

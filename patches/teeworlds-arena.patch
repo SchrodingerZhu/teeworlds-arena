@@ -1,6 +1,6 @@
 diff -ru a/src/base/math.h b/src/base/math.h
 --- a/src/base/math.h	2026-12-21 23:48:57.606160403 -0500
-+++ b/src/base/math.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/base/math.h	2026-12-22 00:09:20.803353720 -0500
 @@ -47,8 +47,8 @@
  	return mix(c20, c21, amount); // c30
  }
@@ -14,7 +14,7 @@ diff -ru a/src/base/math.h b/src/base/math.h
  inline int f2fx(float v) { return (int)(v*(float)(1<<10)); }
 diff -ru a/src/engine/server/server.cpp b/src/engine/server/server.cpp
 --- a/src/engine/server/server.cpp	2026-12-21 23:48:57.608160417 -0500
-+++ b/src/engine/server/server.cpp	2026-12-21 23:48:57.677160920 -0500
++++ b/src/engine/server/server.cpp	2026-12-22 00:09:20.803353720 -0500
 @@ -270,6 +270,11 @@
  
  CServer::CServer() : m_DemoRecorder(&m_SnapshotDelta)
@@ -57,7 +57,7 @@ diff -ru a/src/engine/server/server.cpp b/src/engine/server/server.cpp
  
 diff -ru a/src/engine/server/server.h b/src/engine/server/server.h
 --- a/src/engine/server/server.h	2026-12-21 23:48:57.608160417 -0500
-+++ b/src/engine/server/server.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/engine/server/server.h	2026-12-22 00:09:20.803353720 -0500
 @@ -142,6 +142,12 @@
  
  	CClient m_aClients[MAX_CLIENTS];
@@ -71,9 +71,23 @@ diff -ru a/src/engine/server/server.h b/src/engine/server/server.h
  	CSnapshotDelta m_SnapshotDelta;
  	CSnapshotBuilder m_SnapshotBuilder;
  	CSnapIDPool m_IDPool;
+diff -ru a/src/engine/shared/console.cpp b/src/engine/shared/console.cpp
+--- a/src/engine/shared/console.cpp	2026-12-21 23:48:57.609160424 -0500
++++ b/src/engine/shared/console.cpp	2026-12-22 00:09:20.803353720 -0500
+@@ -273,6 +273,10 @@
+ 
+ void CConsole::Print(int Level, const char *pFrom, const char *pStr, bool Highlighted)
+ {
++	// Offline matches have no output, so they do not format it.
++	if(!m_NumPrintCB)
++		return;
++
+ 	char aTimeBuf[80];
+ 	str_timestamp_format(aTimeBuf, sizeof(aTimeBuf), FORMAT_TIME);
+ 
 diff -ru a/src/game/server/alloc.h b/src/game/server/alloc.h
 --- a/src/game/server/alloc.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/alloc.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/alloc.h	2026-12-22 00:09:20.802353716 -0500
 @@ -23,40 +23,19 @@
  	} \
  	private:
@@ -127,7 +141,7 @@ diff -ru a/src/game/server/alloc.h b/src/game/server/alloc.h
  #endif
 diff -ru a/src/game/server/entities/character.cpp b/src/game/server/entities/character.cpp
 --- a/src/game/server/entities/character.cpp	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/entities/character.cpp	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/entities/character.cpp	2026-12-22 00:09:20.803353720 -0500
 @@ -661,6 +661,9 @@
  	// we got to wait 0.5 secs before respawning
  	m_Alive = false;
@@ -152,7 +166,7 @@ diff -ru a/src/game/server/entities/character.cpp b/src/game/server/entities/cha
  
 diff -ru a/src/game/server/entities/character.h b/src/game/server/entities/character.h
 --- a/src/game/server/entities/character.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/entities/character.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/entities/character.h	2026-12-22 00:09:20.803353720 -0500
 @@ -12,6 +12,7 @@
  class CCharacter : public CEntity
  {
@@ -163,7 +177,7 @@ diff -ru a/src/game/server/entities/character.h b/src/game/server/entities/chara
  	//character's size
 diff -ru a/src/game/server/entities/flag.h b/src/game/server/entities/flag.h
 --- a/src/game/server/entities/flag.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/entities/flag.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/entities/flag.h	2026-12-22 00:09:20.803353720 -0500
 @@ -7,6 +7,7 @@
  
  class CFlag : public CEntity
@@ -174,7 +188,7 @@ diff -ru a/src/game/server/entities/flag.h b/src/game/server/entities/flag.h
  	int m_Team;
 diff -ru a/src/game/server/entities/pickup.h b/src/game/server/entities/pickup.h
 --- a/src/game/server/entities/pickup.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/entities/pickup.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/entities/pickup.h	2026-12-22 00:09:20.803353720 -0500
 @@ -9,6 +9,7 @@
  
  class CPickup : public CEntity
@@ -185,7 +199,7 @@ diff -ru a/src/game/server/entities/pickup.h b/src/game/server/entities/pickup.h
  
 diff -ru a/src/game/server/entities/projectile.h b/src/game/server/entities/projectile.h
 --- a/src/game/server/entities/projectile.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/entities/projectile.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/entities/projectile.h	2026-12-22 00:09:20.803353720 -0500
 @@ -11,6 +11,7 @@
  
  class CProjectile : public CEntity
@@ -194,9 +208,23 @@ diff -ru a/src/game/server/entities/projectile.h b/src/game/server/entities/proj
  public:
  	CProjectile(CGameWorld *pGameWorld, int Type, int Owner, vec2 Pos, vec2 Dir, int Span,
  		int Damage, bool Explosive, float Force, int SoundImpact, int Weapon);
+diff -ru a/src/game/server/entity.cpp b/src/game/server/entity.cpp
+--- a/src/game/server/entity.cpp	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entity.cpp	2026-12-22 00:09:20.803353720 -0500
+@@ -37,6 +37,10 @@
+ 	if(SnappingClient == -1)
+ 		return 0;
+ 
++	// Spectators see the full map, also when they zoom out.
++	if(GameServer()->m_apPlayers[SnappingClient]->GetTeam() == TEAM_SPECTATORS)
++		return 0;
++
+ 	float dx = GameServer()->m_apPlayers[SnappingClient]->m_ViewPos.x-CheckPos.x;
+ 	float dy = GameServer()->m_apPlayers[SnappingClient]->m_ViewPos.y-CheckPos.y;
+ 
 diff -ru a/src/game/server/entity.h b/src/game/server/entity.h
 --- a/src/game/server/entity.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/entity.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/entity.h	2026-12-22 00:09:20.803353720 -0500
 @@ -19,6 +19,7 @@
  private:
  	/* Friend classes */
@@ -207,7 +235,7 @@ diff -ru a/src/game/server/entity.h b/src/game/server/entity.h
  	class CGameWorld *m_pGameWorld;
 diff -ru a/src/game/server/gamecontroller.h b/src/game/server/gamecontroller.h
 --- a/src/game/server/gamecontroller.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/gamecontroller.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/gamecontroller.h	2026-12-22 00:09:20.803353720 -0500
 @@ -17,6 +17,7 @@
  */
  class IGameController
@@ -218,7 +246,7 @@ diff -ru a/src/game/server/gamecontroller.h b/src/game/server/gamecontroller.h
  	class IServer *m_pServer;
 diff -ru a/src/game/server/gamemodes/ctf.cpp b/src/game/server/gamemodes/ctf.cpp
 --- a/src/game/server/gamemodes/ctf.cpp	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/gamemodes/ctf.cpp	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/gamemodes/ctf.cpp	2026-12-22 00:09:20.803353720 -0500
 @@ -179,6 +179,7 @@
  					// CAPTURE! \o/
  					m_aTeamscore[fi^1] += 100;
@@ -248,7 +276,7 @@ diff -ru a/src/game/server/gamemodes/ctf.cpp b/src/game/server/gamemodes/ctf.cpp
  
 diff -ru a/src/game/server/player.h b/src/game/server/player.h
 --- a/src/game/server/player.h	2026-12-21 23:48:57.612160447 -0500
-+++ b/src/game/server/player.h	2026-12-21 23:48:57.677160920 -0500
++++ b/src/game/server/player.h	2026-12-22 00:09:20.803353720 -0500
 @@ -17,6 +17,7 @@
  class CPlayer
  {

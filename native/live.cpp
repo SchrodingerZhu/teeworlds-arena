@@ -16,6 +16,7 @@
 #include <engine/shared/snapshot.h>
 #include <engine/storage.h>
 #include <game/server/gamecontext.h>
+#include <game/server/player.h>
 
 #include <engine/server/register.h>
 #include <engine/server/server.h>
@@ -32,10 +33,26 @@ struct CLiveGame
 	ArenaState m_State;
 	ArenaInput m_aInputs[ARENA_MAX_PLAYERS];
 
+	bool m_aWatching[MAX_CLIENTS];
+
+	// New spectators follow a player at first. They can change the view in the client.
+	void WelcomeSpectators()
+	{
+		CGameContext *pGame = m_Access.m_pGame;
+		for(int i = 0; i < m_Access.m_FirstClientID; i++)
+		{
+			CPlayer *pPlayer = pGame->Server()->ClientIngame(i) ? pGame->m_apPlayers[i] : 0;
+			if(pPlayer && !m_aWatching[i])
+				pPlayer->SetSpectatorID(SPEC_PLAYER, m_Access.ClientID(0));
+			m_aWatching[i] = pPlayer != 0;
+		}
+	}
+
 	static bool BeforeTick(void *pUser)
 	{
 		CLiveGame *pThis = static_cast<CLiveGame *>(pUser);
 		pThis->m_Access.ConnectPlayers(); // a map reload removes the bots
+		pThis->WelcomeSpectators();
 		pThis->m_Access.ReadState(&pThis->m_State);
 		if(!pThis->m_pfnCallback(&pThis->m_State, pThis->m_aInputs, pThis->m_pUser))
 			return false;
@@ -110,6 +127,7 @@ int arena_live_run(const char *data_dir, const char *run_dir, const char *map, i
 	pLive->m_pfnCallback = before_tick;
 	pLive->m_pUser = user;
 	mem_zero(pLive->m_aInputs, sizeof(pLive->m_aInputs));
+	mem_zero(pLive->m_aWatching, sizeof(pLive->m_aWatching));
 	for(int i = 0; i < team_size * 2; i++)
 	{
 		int ID = pLive->m_Access.ClientID(i);

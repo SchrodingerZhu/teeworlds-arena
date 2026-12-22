@@ -33,9 +33,12 @@ def run(
     address = f"tw-0.7+udp://127.0.0.1:{port}"
     viewer = None
     failure = None
+    stopped = False
 
     def before_tick(state, inputs, _):
         nonlocal failure
+        if stopped:
+            return 0
         # An exception cannot pass through the server, so it is kept for the caller.
         try:
             if state.contents.paused:
@@ -49,15 +52,13 @@ def run(
                 if reply is not None:
                     ctypes.memmove(ctypes.addressof(inputs.contents) + team * size, reply, size)
             return 1
-        except BaseException as error:
+        except Exception as error:
             failure = error
             return 0
 
     def stop(*_):
-        raise KeyboardInterrupt
-
-    for number in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(number, stop)
+        nonlocal stopped
+        stopped = True
 
     try:
         for process in processes:
@@ -65,6 +66,10 @@ def run(
         if watch:
             viewer = _start_viewer(address)
         print(f"Connect with DDNet: DDNet 'connect {address}'", flush=True)
+
+        # An exception raised here would be lost between two callbacks, so set a flag.
+        for number in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(number, stop)
 
         labels = [f"{path.name[:13]} {i + 1}" for path in agents for i in range(team_size)]
         clans = [path.name[:11] for path in agents for _ in range(team_size)]
@@ -87,7 +92,7 @@ def run(
             process.close()
         if viewer:
             viewer.terminate()
-    if failure and not isinstance(failure, KeyboardInterrupt):
+    if failure:
         raise failure
     if status != 0:
         raise AgentError(f"the server did not start; is port {port} in use?")

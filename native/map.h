@@ -10,6 +10,9 @@
 class IStorage;
 
 IStorage *CreateDataStorage(const char *data_dir, const char *run_dir);
+// Holds one file in memory. The engine keeps map files open, and a training run
+// has more matches than a process may have open files.
+IStorage *CreateMemoryStorage(const std::vector<char> &File);
 
 struct ArenaMap
 {
@@ -17,10 +20,10 @@ struct ArenaMap
 	static constexpr uint16_t UNREACHABLE = 0xffff;
 	static constexpr float COST_PER_TILE = 10.0f;
 
-	std::string m_DataDir;
 	std::string m_Name;
 	int m_Width = 0;
 	int m_Height = 0;
+	std::vector<char> m_File;
 	std::vector<uint8_t> m_Tiles;
 
 	uint8_t Tile(int x, int y) const;
