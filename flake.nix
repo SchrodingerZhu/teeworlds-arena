@@ -59,9 +59,16 @@
             export ARENA_LIBRARY=${native}/lib/libarena.so ARENA_DATA=${teeworlds-src}/datasrc
           '';
           makeWrapperArgs = [
-            "--set-default ARENA_LIBRARY ${native}/lib/libarena.so"
-            "--set-default ARENA_DATA ${teeworlds-src}/datasrc"
-            "--suffix PATH : ${pkgs.lib.makeBinPath [ pkgs.ddnet ]}"
+            "--set-default"
+            "ARENA_LIBRARY"
+            "${native}/lib/libarena.so"
+            "--set-default"
+            "ARENA_DATA"
+            "${teeworlds-src}/datasrc"
+            "--suffix"
+            "PATH"
+            ":"
+            "${pkgs.lib.makeBinPath [ pkgs.ddnet ]}"
           ];
           meta.mainProgram = "arena";
         };

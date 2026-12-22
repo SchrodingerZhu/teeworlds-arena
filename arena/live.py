@@ -2,6 +2,7 @@
 
 import ctypes
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -51,6 +52,12 @@ def run(
         except BaseException as error:
             failure = error
             return 0
+
+    def stop(*_):
+        raise KeyboardInterrupt
+
+    for number in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(number, stop)
 
     try:
         for process in processes:
