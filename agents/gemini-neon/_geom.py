@@ -1,4 +1,4 @@
-"""Fast Teeworlds map geometry, exact DDA raycasting, hazard precomputation, and multi-lane discovery."""
+"""Fast Teeworlds map geometry, exact DDA raycasting, unhookable & cliff-edge route discovery."""
 
 from __future__ import annotations
 
@@ -16,6 +16,17 @@ TILE_EMPTY = int(Tile.EMPTY)
 TILE_SOLID = int(Tile.SOLID)
 TILE_DEATH = int(Tile.DEATH)
 TILE_UNHOOKABLE = int(Tile.UNHOOKABLE)
+
+# Upper-hemisphere probes to check if a SOLID hook anchor is reachable from airspace
+_HOOK_CHECK_DIRS = (
+    (0.0, -1.0),
+    (0.5, -0.866),
+    (-0.5, -0.866),
+    (0.866, -0.5),
+    (-0.866, -0.5),
+    (0.98, -0.20),
+    (-0.98, -0.20),
+)
 
 
 def point_to_segment_dist_sq(
@@ -42,7 +53,7 @@ def point_to_segment_dist_sq(
 
 
 class MapGeometry:
-    """Precomputed map geometry, ultra-fast scalar queries, and automatic lane discovery."""
+    """Precomputed map geometry, ultra-fast scalar queries, and multi-route / edge-swing discovery."""
 
     def __init__(self, arena_map):
         self.map = arena_map
@@ -55,6 +66,7 @@ class MapGeometry:
         t_arr = self.tiles
 
         self.has_death: bool = bool(np.any(t_arr == TILE_DEATH))
+        self.has_unhookable: bool = bool(np.any(t_arr == TILE_UNHOOKABLE))
 
         pit_below = bytearray(w * h)
         floor_y = np.full((h, w), h * TILE, dtype=np.float32)
@@ -94,6 +106,27 @@ class MapGeometry:
         self.floor_y_flat: list[float] = floor_y.reshape(-1).tolist()
         self.ceil_dist: bytes = bytes(ceil_dist)
 
+        # Precompute proximity to UNHOOKABLE tiles (within 3 tiles) for rocket-climb decisions
+        unhook_near = bytearray(w * h)
+        if self.has_unhookable:
+            u_mask = (t_arr == TILE_UNHOOKABLE)
+            # Fast numpy 7x7 dilation via shifts
+            dil = np.zeros_like(u_mask)
+            for dr in range(-3, 4):
+                r0_s = max(0, dr)
+                r1_s = h + min(0, dr)
+                r0_d = max(0, -dr)
+                r1_d = h + min(0, -dr)
+                for dc in range(-3, 4):
+                    c0_s = max(0, dc)
+                    c1_s = w + min(0, dc)
+                    c0_d = max(0, -dc)
+                    c1_d = w + min(0, -dc)
+                    dil[r0_d:r1_d, c0_d:c1_d] |= u_mask[r0_s:r1_s, c0_s:c1_s]
+            unhook_near = bytearray(dil.astype(np.uint8).tobytes())
+        self.unhook_near: bytes = bytes(unhook_near)
+
+        # BFS tile distance to nearest DEATH tile (cap 15)
         death_dist = bytearray([15] * (w * h))
         if self.has_death:
             q: deque[int] = deque()
@@ -147,9 +180,21 @@ class MapGeometry:
         self.mid_sweeper_spot: tuple[float, float] = (0.0, 0.0)
         self.stalemate_spots: list[tuple[float, float]] = []
         self.flank_waypoints: list[tuple[float, float]] = []
+        self.high_flank: tuple[float, float] | None = None
+        self.low_flank: tuple[float, float] | None = None
+        # Cliff-edge / under-island hook-swing escape waypoints (e.g., ctf5 lower edges!)
+        self.edge_escape_waypoints: list[tuple[float, float]] = []
+
+    def solid_hook_reachable(self, x: float, y: float, max_dist: float = 340.0) -> bool:
+        """True if at least one SOLID hookable surface is reachable in the upper hemisphere."""
+        for dx, dy in _HOOK_CHECK_DIRS:
+            dist, _, _, tile, _, _ = self.raycast(x, y, dx, dy, max_dist)
+            if tile == TILE_SOLID and dist >= 44.0:
+                return True
+        return False
 
     def init_landmarks(self, state, team: int) -> None:
-        """Analyze flag stands, pickups, perches, and alternate flank lanes."""
+        """Analyze flag stands, pickups, perches, high/low flanks, and cliff-edge hook routes."""
         if self.initialized_landmarks:
             return
         self.initialized_landmarks = True
@@ -193,10 +238,9 @@ class MapGeometry:
                 best_perch = (wx, wy)
         self.defender_perch = best_perch
 
-        # 2. Forward midfield sweeper spot (used by defender when all enemies are far)
+        # 2. Forward midfield sweeper spot
         mid_steps = max(10, int(self.flag_dist * 0.44))
         self.mid_sweeper_spot = self.map.waypoint(self.own_stand, self.enemy_stand, mid_steps)
-        # Prefer a central Laser/Grenade/Ninja pickup near midfield if one exists!
         best_mid_pk = None
         best_mid_s = -1e9
         for idx, p in enumerate(pickups):
@@ -232,8 +276,7 @@ class MapGeometry:
             chosen = [self.own_stand]
         self.stalemate_spots = chosen
 
-        # 4. Automatic Multi-Lane Flank Route Discovery!
-        # Sample the shortest Dijkstra path from own_stand to enemy_stand
+        # 4. Multi-Lane Flank & Cliff-Edge Hook-Swing Route Discovery!
         main_pts: list[tuple[float, float]] = []
         num_samples = min(28, max(6, int(self.flag_dist // 8)))
         for k in range(1, num_samples):
@@ -249,10 +292,9 @@ class MapGeometry:
         x_hi = max(self.own_stand[0], self.enemy_stand[0])
         x_span = max(x_hi - x_lo, 64.0)
 
-        # Gather candidate alternate-lane waypoints from pickups + coarse map grid
-        cand_points: list[tuple[float, float, float]] = []  # (x, y, pickup_bonus)
+        cand_points: list[tuple[float, float, float]] = []
         for p in pickups:
-            if x_lo + 0.15 * x_span <= p.x <= x_hi - 0.15 * x_span:
+            if x_lo + 0.12 * x_span <= p.x <= x_hi - 0.12 * x_span:
                 bonus = (
                     22.0
                     if p.type in (PickupType.GRENADE, PickupType.LASER, PickupType.NINJA)
@@ -262,41 +304,55 @@ class MapGeometry:
                 )
                 cand_points.append((float(p.x), float(p.y), bonus))
 
-        # Also sample coarse empty floor/air tiles across 3 x-slices (35%, 50%, 65%)
-        # so maps without upper pickups still discover upper/lower skyways!
-        for frac in (0.38, 0.52, 0.66):
+        for frac in (0.28, 0.42, 0.56, 0.72):
             gx = x_lo + frac * x_span
             col = max(1, min(self.width - 2, int(gx * INV_TILE)))
             for row in range(2, self.height - 2, 3):
                 if self.tiles_bytes[row * self.width + col] == TILE_EMPTY:
-                    wx = (col + 0.5) * TILE
-                    wy = (row + 0.5) * TILE
-                    cand_points.append((wx, wy, 0.0))
+                    cand_points.append(((col + 0.5) * TILE, (row + 0.5) * TILE, 0.0))
 
-        # Score high-flank (above main path) and low-flank (below main path) candidates
         best_high = None
         best_high_s = -1e9
         best_low = None
         best_low_s = -1e9
+        edge_cands: list[tuple[float, tuple[float, float]]] = []
 
-        max_route_len = self.flag_dist * 1.48
+        max_route_len = self.flag_dist * 1.52
         for px, py, pbonus in cand_points:
-            if self.is_pit_below(px, py):
-                continue
+            pit = self.is_pit_below(px, py)
             my_ref = main_y_near_x(px)
-            v_sep = my_ref - py  # > 0 means ABOVE main path (high ground!)
-            if abs(v_sep) < 160.0:  # require at least 5 tiles vertical separation
+            v_sep = my_ref - py  # > 0 means ABOVE main path
+
+            # Detect safe cliff-edge / under-island hook-swing waypoints (e.g. ctf5 underside!)
+            if pit and self.has_death:
+                d_clear = self.floor_y_at(px, py) - py
+                if (
+                    d_clear >= 280.0
+                    and py > my_ref + 96.0
+                    and self.solid_hook_reachable(px, py, 300.0)
+                ):
+                    hd = self.map.distance(self.own_stand, (px, py))
+                    ed = self.map.distance((px, py), self.enemy_stand)
+                    total = hd + ed
+                    if total <= self.flag_dist * 1.65 and hd >= 14.0 and ed >= 14.0:
+                        # Prefer under-cliff spots with solid hookable rock closely overhead!
+                        c_clear = self.ceil_clearance_tiles(px, py)
+                        c_bonus = 24.0 if (1 <= c_clear <= 8) else 0.0
+                        es = pbonus + c_bonus + min((py - my_ref) / 32.0, 20.0) * 1.5 - ((total - self.flag_dist) / self.flag_dist) * 55.0
+                        edge_cands.append((es, (px, py)))
+                continue
+
+            if abs(v_sep) < 150.0:
                 continue
             hd = self.map.distance(self.own_stand, (px, py))
             ed = self.map.distance((px, py), self.enemy_stand)
             total = hd + ed
             if total > max_route_len or hd < 12.0 or ed < 12.0:
                 continue
-            # Prefer routes that aren't huge detours and sit nicely in mid-to-enemy half
             detour_ratio = (total - self.flag_dist) / self.flag_dist
             score = pbonus + min(abs(v_sep) / 32.0, 18.0) * 2.2 - detour_ratio * 75.0
             if v_sep > 0:
-                score += 12.0  # High ground advantage!
+                score += 12.0
                 if score > best_high_s:
                     best_high_s = score
                     best_high = (px, py)
@@ -305,12 +361,28 @@ class MapGeometry:
                     best_low_s = score
                     best_low = (px, py)
 
+        self.high_flank = best_high if (best_high is not None and best_high_s > 0.0) else None
+        self.low_flank = best_low if (best_low is not None and best_low_s > 0.0) else None
+
         flanks: list[tuple[float, float]] = []
-        if best_high is not None and best_high_s > 0.0:
-            flanks.append(best_high)
-        if best_low is not None and best_low_s > 0.0:
-            flanks.append(best_low)
+        if self.high_flank is not None:
+            flanks.append(self.high_flank)
+        if self.low_flank is not None:
+            flanks.append(self.low_flank)
         self.flank_waypoints = flanks
+
+        # Select up to 3 spatially diverse cliff-edge hook-swing waypoints across the map!
+        edge_cands.sort(key=lambda item: item[0], reverse=True)
+        chosen_edges: list[tuple[float, float]] = []
+        for _, ept in edge_cands:
+            if all(abs(ept[0] - c[0]) > x_span * 0.18 for c in chosen_edges):
+                chosen_edges.append(ept)
+                if len(chosen_edges) >= 3:
+                    break
+        # Fallback for maps without death pits: use low_flank as an alternate under-route escape
+        if not chosen_edges and self.low_flank is not None:
+            chosen_edges.append(self.low_flank)
+        self.edge_escape_waypoints = chosen_edges
 
     def tile_at_cell(self, c: int, r: int) -> int:
         if r >= self.height:
@@ -331,6 +403,15 @@ class MapGeometry:
     def is_solid(self, x: float, y: float) -> bool:
         t = self.tile_at(x, y)
         return t == TILE_SOLID or t == TILE_UNHOOKABLE
+
+    def is_unhookable_near(self, x: float, y: float) -> bool:
+        if not self.has_unhookable:
+            return False
+        c = int(math.floor(x * INV_TILE))
+        r = int(math.floor(y * INV_TILE))
+        if c < 0 or c >= self.width or r < 0 or r >= self.height:
+            return False
+        return self.unhook_near[r * self.width + c] != 0
 
     def is_pit_below(self, x: float, y: float) -> bool:
         if not self.has_death:
