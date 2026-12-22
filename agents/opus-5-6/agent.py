@@ -1,10 +1,12 @@
 """Policy trained with self-play. arena/train.py writes policy.npz."""
 
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 
 from arena import Context, Input, State
+from arena.match import Match
 from arena.policy import FRAME_SKIP, Policy, decode, observe
 
 
@@ -15,6 +17,9 @@ class Agent:
         self.random = np.random.default_rng([context.seed, context.team])
         self.actions = None
         self.next_decision = 0
+        # The first look at a map finds its routes. On a large map this takes longer than a turn.
+        with closing(Match(context.map, context.team_size, context.seed, 1)) as match:
+            observe(context.map, match.state, context.players)
 
     def act(self, state: State) -> list[Input]:
         players = self.context.players
