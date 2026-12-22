@@ -1,0 +1,278 @@
+diff -ru a/src/base/math.h b/src/base/math.h
+--- a/src/base/math.h	2026-12-21 23:48:57.606160403 -0500
++++ b/src/base/math.h	2026-12-21 23:48:57.677160920 -0500
+@@ -47,8 +47,8 @@
+ 	return mix(c20, c21, amount); // c30
+ }
+ 
+-inline int random_int() { return (((rand() & 0xffff) << 16) | (rand() & 0xffff)) & 0x7FFFFFFF; };
+-inline float frandom() { return rand()/(float)(RAND_MAX); }
++int random_int(); // seeded per game world, see arena/native
++inline float frandom() { return random_int()/(float)0x7FFFFFFF; }
+ 
+ // float to fixed
+ inline int f2fx(float v) { return (int)(v*(float)(1<<10)); }
+diff -ru a/src/engine/server/server.cpp b/src/engine/server/server.cpp
+--- a/src/engine/server/server.cpp	2026-12-21 23:48:57.608160417 -0500
++++ b/src/engine/server/server.cpp	2026-12-21 23:48:57.677160920 -0500
+@@ -270,6 +270,11 @@
+ 
+ CServer::CServer() : m_DemoRecorder(&m_SnapshotDelta)
+ {
++	mem_zero(m_aaBotNames, sizeof(m_aaBotNames));
++	mem_zero(m_aaBotClans, sizeof(m_aaBotClans));
++	m_pfnBeforeTick = 0;
++	m_pBeforeTickUser = 0;
++
+ 	m_TickSpeed = SERVER_TICK_SPEED;
+ 
+ 	m_pGameServer = 0;
+@@ -427,7 +432,7 @@
+ const char *CServer::ClientName(int ClientID) const
+ {
+ 	if(ClientID < 0 || ClientID >= MAX_CLIENTS || m_aClients[ClientID].m_State == CServer::CClient::STATE_EMPTY)
+-		return "(invalid)";
++		return ClientID >= 0 && ClientID < MAX_CLIENTS && m_aaBotNames[ClientID][0] ? m_aaBotNames[ClientID] : "(invalid)";
+ 	if(m_aClients[ClientID].m_State == CServer::CClient::STATE_INGAME)
+ 		return m_aClients[ClientID].m_aName;
+ 	else
+@@ -438,7 +443,7 @@
+ const char *CServer::ClientClan(int ClientID) const
+ {
+ 	if(ClientID < 0 || ClientID >= MAX_CLIENTS || m_aClients[ClientID].m_State == CServer::CClient::STATE_EMPTY)
+-		return "";
++		return ClientID >= 0 && ClientID < MAX_CLIENTS ? m_aaBotClans[ClientID] : "";
+ 	if(m_aClients[ClientID].m_State == CServer::CClient::STATE_INGAME)
+ 		return m_aClients[ClientID].m_aClan;
+ 	else
+@@ -1443,6 +1448,9 @@
+ 					}
+ 				}
+ 
++				if(m_pfnBeforeTick && !m_pfnBeforeTick(m_pBeforeTickUser))
++					m_RunServer = 0;
++
+ 				GameServer()->OnTick();
+ 			}
+ 
+diff -ru a/src/engine/server/server.h b/src/engine/server/server.h
+--- a/src/engine/server/server.h	2026-12-21 23:48:57.608160417 -0500
++++ b/src/engine/server/server.h	2026-12-21 23:48:57.677160920 -0500
+@@ -142,6 +142,12 @@
+ 
+ 	CClient m_aClients[MAX_CLIENTS];
+ 
++	// Bots use client slots that have no network connection.
++	char m_aaBotNames[MAX_CLIENTS][MAX_NAME_LENGTH];
++	char m_aaBotClans[MAX_CLIENTS][MAX_CLAN_LENGTH];
++	bool (*m_pfnBeforeTick)(void *pUser); // the server stops when this returns false
++	void *m_pBeforeTickUser;
++
+ 	CSnapshotDelta m_SnapshotDelta;
+ 	CSnapshotBuilder m_SnapshotBuilder;
+ 	CSnapIDPool m_IDPool;
+diff -ru a/src/game/server/alloc.h b/src/game/server/alloc.h
+--- a/src/game/server/alloc.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/alloc.h	2026-12-21 23:48:57.677160920 -0500
+@@ -23,40 +23,19 @@
+ 	} \
+ 	private:
+ 
++// Objects live on the heap so that one process can run many game worlds.
+ #define MACRO_ALLOC_POOL_ID() \
+ 	public: \
+-	void *operator new(size_t Size, int id); \
+-	void operator delete(void *p, int id); \
+-	void operator delete(void *p); \
+-	private:
+-
+-#define MACRO_ALLOC_POOL_ID_IMPL(POOLTYPE, PoolSize) \
+-	static char ms_PoolData##POOLTYPE[PoolSize][sizeof(POOLTYPE)] = {{0}}; \
+-	static int ms_PoolUsed##POOLTYPE[PoolSize] = {0}; \
+-	void *POOLTYPE::operator new(size_t Size, int id) \
+-	{ \
+-		dbg_assert(sizeof(POOLTYPE) == Size, "size error"); \
+-		dbg_assert(!ms_PoolUsed##POOLTYPE[id], "already used"); \
+-		/*dbg_msg("pool", "++ %s %d", #POOLTYPE, id);*/ \
+-		ms_PoolUsed##POOLTYPE[id] = 1; \
+-		mem_zero(ms_PoolData##POOLTYPE[id], Size); \
+-		return ms_PoolData##POOLTYPE[id]; \
+-	} \
+-	void POOLTYPE::operator delete(void *p, int id) \
++	void *operator new(size_t Size, int id) \
+ 	{ \
+-		dbg_assert(ms_PoolUsed##POOLTYPE[id], "not used"); \
+-		dbg_assert(id == (POOLTYPE*)p - (POOLTYPE*)ms_PoolData##POOLTYPE, "invalid id"); \
+-		/*dbg_msg("pool", "-- %s %d", #POOLTYPE, id);*/ \
+-		ms_PoolUsed##POOLTYPE[id] = 0; \
+-		mem_zero(ms_PoolData##POOLTYPE[id], sizeof(POOLTYPE)); \
++		void *p = mem_alloc(Size, 1); \
++		mem_zero(p, Size); \
++		return p; \
+ 	} \
+-	void POOLTYPE::operator delete(void *p) \
+-	{ \
+-		int id = (POOLTYPE*)p - (POOLTYPE*)ms_PoolData##POOLTYPE; \
+-		dbg_assert(ms_PoolUsed##POOLTYPE[id], "not used"); \
+-		/*dbg_msg("pool", "-- %s %d", #POOLTYPE, id);*/ \
+-		ms_PoolUsed##POOLTYPE[id] = 0; \
+-		mem_zero(ms_PoolData##POOLTYPE[id], sizeof(POOLTYPE)); \
+-	}
++	void operator delete(void *p, int id) { mem_free(p); } \
++	void operator delete(void *p) { mem_free(p); } \
++	private:
++
++#define MACRO_ALLOC_POOL_ID_IMPL(POOLTYPE, PoolSize)
+ 
+ #endif
+diff -ru a/src/game/server/entities/character.cpp b/src/game/server/entities/character.cpp
+--- a/src/game/server/entities/character.cpp	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entities/character.cpp	2026-12-21 23:48:57.677160920 -0500
+@@ -661,6 +661,9 @@
+ 	// we got to wait 0.5 secs before respawning
+ 	m_Alive = false;
+ 	m_pPlayer->m_RespawnTick = Server()->Tick()+Server()->TickSpeed()/2;
++	m_pPlayer->m_Stats.m_Deaths++;
++	if(Killer >= 0 && Killer != m_pPlayer->GetCID() && GameServer()->m_apPlayers[Killer])
++		GameServer()->m_apPlayers[Killer]->m_Stats.m_Kills++;
+ 	int ModeSpecial = GameServer()->m_pController->OnCharacterDeath(this, (Killer < 0) ? 0 : GameServer()->m_apPlayers[Killer], Weapon);
+ 
+ 	char aBuf[256];
+@@ -757,6 +760,11 @@
+ 		m_Health -= Dmg;
+ 	}
+ 
++	int DamageDone = OldHealth-max(m_Health, 0) + OldArmor-m_Armor;
++	m_pPlayer->m_Stats.m_DamageTaken += DamageDone;
++	if(From >= 0 && From != m_pPlayer->GetCID() && GameServer()->m_apPlayers[From])
++		GameServer()->m_apPlayers[From]->m_Stats.m_DamageDealt += DamageDone;
++
+ 	// create healthmod indicator
+ 	GameServer()->CreateDamage(m_Pos, m_pPlayer->GetCID(), Source, OldHealth-m_Health, OldArmor-m_Armor, From == m_pPlayer->GetCID());
+ 
+diff -ru a/src/game/server/entities/character.h b/src/game/server/entities/character.h
+--- a/src/game/server/entities/character.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entities/character.h	2026-12-21 23:48:57.677160920 -0500
+@@ -12,6 +12,7 @@
+ class CCharacter : public CEntity
+ {
+ 	MACRO_ALLOC_POOL_ID()
++	friend struct CArenaAccess;
+ 
+ public:
+ 	//character's size
+diff -ru a/src/game/server/entities/flag.h b/src/game/server/entities/flag.h
+--- a/src/game/server/entities/flag.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entities/flag.h	2026-12-21 23:48:57.677160920 -0500
+@@ -7,6 +7,7 @@
+ 
+ class CFlag : public CEntity
+ {
++	friend struct CArenaAccess;
+ private:
+ 	/* Identity */
+ 	int m_Team;
+diff -ru a/src/game/server/entities/pickup.h b/src/game/server/entities/pickup.h
+--- a/src/game/server/entities/pickup.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entities/pickup.h	2026-12-21 23:48:57.677160920 -0500
+@@ -9,6 +9,7 @@
+ 
+ class CPickup : public CEntity
+ {
++	friend struct CArenaAccess;
+ public:
+ 	CPickup(CGameWorld *pGameWorld, int Type, vec2 Pos);
+ 
+diff -ru a/src/game/server/entities/projectile.h b/src/game/server/entities/projectile.h
+--- a/src/game/server/entities/projectile.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entities/projectile.h	2026-12-21 23:48:57.677160920 -0500
+@@ -11,6 +11,7 @@
+ 
+ class CProjectile : public CEntity
+ {
++	friend struct CArenaAccess;
+ public:
+ 	CProjectile(CGameWorld *pGameWorld, int Type, int Owner, vec2 Pos, vec2 Dir, int Span,
+ 		int Damage, bool Explosive, float Force, int SoundImpact, int Weapon);
+diff -ru a/src/game/server/entity.h b/src/game/server/entity.h
+--- a/src/game/server/entity.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/entity.h	2026-12-21 23:48:57.677160920 -0500
+@@ -19,6 +19,7 @@
+ private:
+ 	/* Friend classes */
+ 	friend class CGameWorld; // for entity list handling
++	friend struct CArenaAccess;
+ 
+ 	/* Identity */
+ 	class CGameWorld *m_pGameWorld;
+diff -ru a/src/game/server/gamecontroller.h b/src/game/server/gamecontroller.h
+--- a/src/game/server/gamecontroller.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/gamecontroller.h	2026-12-21 23:48:57.677160920 -0500
+@@ -17,6 +17,7 @@
+ */
+ class IGameController
+ {
++	friend struct CArenaAccess;
+ 	class CGameContext *m_pGameServer;
+ 	class CConfig *m_pConfig;
+ 	class IServer *m_pServer;
+diff -ru a/src/game/server/gamemodes/ctf.cpp b/src/game/server/gamemodes/ctf.cpp
+--- a/src/game/server/gamemodes/ctf.cpp	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/gamemodes/ctf.cpp	2026-12-21 23:48:57.677160920 -0500
+@@ -179,6 +179,7 @@
+ 					// CAPTURE! \o/
+ 					m_aTeamscore[fi^1] += 100;
+ 					F->GetCarrier()->GetPlayer()->m_Score += 5;
++					F->GetCarrier()->GetPlayer()->m_Stats.m_FlagCaptures++;
+ 					float Diff = Server()->Tick() - F->GetGrabTick();
+ 
+ 					char aBuf[64];
+@@ -215,6 +216,7 @@
+ 					{
+ 						CCharacter *pChr = apCloseCCharacters[i];
+ 						pChr->GetPlayer()->m_Score += 1;
++						pChr->GetPlayer()->m_Stats.m_FlagReturns++;
+ 
+ 						char aBuf[256];
+ 						str_format(aBuf, sizeof(aBuf), "flag_return player='%d:%s' team=%d",
+@@ -231,7 +233,10 @@
+ 				{
+ 					// take the flag
+ 					if(F->IsAtStand())
++					{
+ 						m_aTeamscore[fi^1]++;
++						apCloseCCharacters[i]->GetPlayer()->m_Stats.m_FlagGrabs++;
++					}
+ 
+ 					F->Grab(apCloseCCharacters[i]);
+ 
+diff -ru a/src/game/server/player.h b/src/game/server/player.h
+--- a/src/game/server/player.h	2026-12-21 23:48:57.612160447 -0500
++++ b/src/game/server/player.h	2026-12-21 23:48:57.677160920 -0500
+@@ -17,6 +17,7 @@
+ class CPlayer
+ {
+ 	MACRO_ALLOC_POOL_ID()
++	friend struct CArenaAccess;
+ 
+ public:
+ 	CPlayer(CGameContext *pGameServer, int ClientID, bool Dummy, bool AsSpec = false);
+@@ -95,6 +96,18 @@
+ 
+ 	int m_InactivityTickCounter;
+ 
++	// totals since the player joined
++	struct CStats
++	{
++		int m_Kills;
++		int m_Deaths;
++		int m_DamageDealt;
++		int m_DamageTaken;
++		int m_FlagGrabs;
++		int m_FlagReturns;
++		int m_FlagCaptures;
++	} m_Stats;
++
+ 	struct
+ 	{
+ 		int m_TargetX;
