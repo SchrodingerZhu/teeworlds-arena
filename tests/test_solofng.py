@@ -37,6 +37,13 @@ def test_same_seed_gives_same_match():
     assert random_match(3) != random_match(4)
 
 
+def test_player_can_shoot_at_the_start():
+    with closing(Match(Map(MAP), 2, 1, 100)) as match:
+        match.inputs[0] = Input(fire=1, weapon=Weapon.LASER, aim_x=1)
+        match.step()  # the server does not shoot on the first input of a player
+        assert match.step().players[0].reload_ticks[Weapon.LASER]
+
+
 def first_frozen_players(seed: int) -> list[int]:
     arena_map = Map(MAP)
     agents = [load_agent_class(AGENTS / "template")(Context(i, 2, arena_map, seed)) for i in range(2)]
