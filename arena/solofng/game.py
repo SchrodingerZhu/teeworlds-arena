@@ -76,8 +76,11 @@ class SoloFng(Game):
     def schedule(self, agents, maps, games):
         for map_name in maps:
             for game in range(games):
-                first = game % len(agents)
-                yield (*agents[first:], *agents[:first]), map_name, game
+                # Each order is also played in reverse with the same seed, so that no agent is ahead of another more often.
+                seed, is_reversed = divmod(game, 2)
+                first = seed % len(agents)
+                order = (*agents[first:], *agents[:first])
+                yield order[::-1] if is_reversed else order, map_name, seed
 
     def play(self, agents, map_name, seconds, seed):
         """An agent that fails gets the last place. The others play on."""
@@ -123,7 +126,7 @@ class SoloFng(Game):
     def live(self, agents, map_name, minutes, port, run_dir, record, watch, seed):
         def serve(before_tick):
             return native.library().arena_live_run(
-                native.data_dir().encode(),
+                native.server_data_dir().encode(),
                 str(run_dir.resolve()).encode(),
                 map_name.encode(),
                 len(agents),

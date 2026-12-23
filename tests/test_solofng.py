@@ -1,10 +1,12 @@
 from contextlib import closing
+from itertools import permutations
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from arena.solofng import SPIKE_POINTS, Input, Map, Tile, Weapon
+from arena.agent import load_agent_class
+from arena.solofng import SPIKE_POINTS, Context, Input, Map, Tile, Weapon
 from arena.solofng.game import SoloFng
 from arena.solofng.match import Match
 
@@ -33,6 +35,27 @@ def test_players_start_alive_with_laser():
 def test_same_seed_gives_same_match():
     assert random_match(3) == random_match(3)
     assert random_match(3) != random_match(4)
+
+
+def first_frozen_players(seed: int) -> list[int]:
+    arena_map = Map(MAP)
+    agents = [load_agent_class(AGENTS / "template")(Context(i, 2, arena_map, seed)) for i in range(2)]
+    with closing(Match(arena_map, 2, seed, 3000)) as match:
+        while match.state.ticks_left and not any(p.frozen_ticks for p in match.state.players):
+            match.inputs[:] = [agent.act(match.state) for agent in agents]
+            match.step()
+        return [p.id for p in match.state.players if p.frozen_ticks]
+
+
+def test_index_does_not_decide_who_shoots_first():
+    assert {i for seed in range(12) for i in first_frozen_players(seed)} == {0, 1}
+
+
+def test_schedule_gives_each_pair_of_agents_both_orders():
+    agents = [Path(name) for name in "abc"]
+    orders = [order for order, _, _ in SoloFng().schedule(agents, [MAP], 6)]
+    for a, b in permutations(agents, 2):
+        assert sum(order.index(a) < order.index(b) for order in orders) == 3
 
 
 def test_only_one_match_at_a_time():
