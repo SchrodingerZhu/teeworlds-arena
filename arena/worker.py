@@ -1,15 +1,15 @@
 """Process that hosts one agent. AgentProcess starts it."""
 
 import ctypes
+import importlib
 import json
 import os
 import sys
 import time
 from pathlib import Path
 
-from .agent import _TIME, Context, load_agent_class
-from .map import Map
-from .types import Input, State
+from .agent import _TIME, load_agent_class
+from .types import Input
 
 
 def main() -> None:
@@ -17,21 +17,24 @@ def main() -> None:
     replies = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # output of the agent must not mix with its replies
 
-    context = Context(setup["team"], setup["team_size"], Map(setup["map"]), setup["seed"])
+    game = importlib.import_module(f"arena.{setup['game']}")
+    context = game.Context(map=game.Map(setup["map"]), seed=setup["seed"], **setup["seat"])
     agent = load_agent_class(Path(setup["folder"]))(context)
     replies.write(b"R")
     replies.flush()
 
-    state = State()
+    num_inputs = setup["num_inputs"]
+    state = game.State()
     requests = sys.stdin.buffer
-    while requests.readinto(state) == ctypes.sizeof(State):
+    while requests.readinto(state) == ctypes.sizeof(state):
         start = time.perf_counter()
-        inputs = list(agent.act(state))
+        answer = agent.act(state)
         elapsed = time.perf_counter() - start
-        if len(inputs) != context.team_size:
-            raise ValueError(f"act() returned {len(inputs)} inputs for {context.team_size} players")
+        inputs = [answer] if isinstance(answer, Input) else list(answer)
+        if len(inputs) != num_inputs:
+            raise ValueError(f"act() returned {len(inputs)} inputs for {num_inputs} players")
         replies.write(_TIME.pack(elapsed))
-        replies.write((Input * context.team_size)(*inputs))
+        replies.write((Input * num_inputs)(*inputs))
         replies.flush()
 
 

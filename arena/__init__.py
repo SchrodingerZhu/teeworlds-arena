@@ -1,31 +1,7 @@
-"""Team capture-the-flag arena. Agents need only the names exported here."""
+"""Arena for learned and hand-written agents. Each game is a module: `arena.ctf`, `arena.solofng`.
 
-from .agent import Context
-from .map import Map
-from .types import (
-    BLUE,
-    RED,
-    TICKS_PER_SECOND,
-    FlagStatus,
-    HookState,
-    Input,
-    PickupType,
-    State,
-    Tile,
-    Weapon,
-)
+The names of `arena.ctf` are also available here, for agents that import them from `arena`.
+"""
 
-__all__ = [
-    "BLUE",
-    "RED",
-    "TICKS_PER_SECOND",
-    "Context",
-    "FlagStatus",
-    "HookState",
-    "Input",
-    "Map",
-    "PickupType",
-    "State",
-    "Tile",
-    "Weapon",
-]
+from .ctf import *  # noqa: F403
+from .ctf import __all__  # noqa: F401

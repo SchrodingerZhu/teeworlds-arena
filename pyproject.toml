@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arena"
-version = "0.1.0"
-description = "Team capture-the-flag arena for learned and hand-written Teeworlds agents"
+version = "0.2.0"
+description = "Arena for learned and hand-written agents in Teeworlds and DDNet games"
 requires-python = ">=3.11"
 dependencies = ["numpy"]
 
@@ -16,7 +16,7 @@ train = ["torch"]
 arena = "arena.cli:main"
 
 [tool.setuptools]
-packages = ["arena"]
+packages = ["arena", "arena.ctf", "arena.solofng"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -4,7 +4,7 @@ from ctypes import byref, c_float, c_int32, c_uint8
 
 import numpy as np
 
-from . import native
+from .native import pointer
 
 TILE_SIZE = 32
 Point = tuple[float, float]
@@ -13,10 +13,10 @@ Point = tuple[float, float]
 class Map:
     """A map. Positions are in the same units as `State`; a tile is 32 units."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, library, data_dir: str):
         self.name = name
-        self._lib = native.library()
-        self.handle = self._lib.arena_map_load(native.data_dir().encode(), name.encode())
+        self._lib = library
+        self.handle = library.arena_map_load(data_dir.encode(), name.encode())
         if not self.handle:
             raise ValueError(f"cannot load map {name!r}")
         width, height = c_int32(), c_int32()
@@ -24,7 +24,7 @@ class Map:
         self.width, self.height = width.value, height.value
         #: Tile values, indexed as tiles[row, column].
         self.tiles = np.zeros((self.height, self.width), np.uint8)
-        self._lib.arena_map_tiles(self.handle, native.pointer(self.tiles, c_uint8))
+        self._lib.arena_map_tiles(self.handle, pointer(self.tiles, c_uint8))
 
     def distance(self, start: Point, goal: Point) -> float:
         """Length in tiles of the path from `start` to `goal`."""
