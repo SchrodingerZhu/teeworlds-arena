@@ -51,6 +51,7 @@ Add `--record` to save demos in `runs/live/demos`.
 | `ctf` | `template` | Smallest example. Copy it to start |
 | `solofng` | `opus-5-6` | Learned movement, with calculated laser shots |
 | `solofng` | `gpt-6-3-astra` | Written rules, with shots that reflect from walls |
+| `solofng` | `gemini-neon` | Written rules for movement and shots, with a learned choice of tactics |
 | `solofng` | `scripted` | Written by hand. Uses the laser, the hook, and the hammer |
 | `solofng` | `template` | Smallest example. Copy it to start |
 

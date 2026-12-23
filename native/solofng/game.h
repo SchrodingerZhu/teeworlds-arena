@@ -54,7 +54,8 @@ private:
 	void ReadPlayer(int Player, ArenaPlayer *pOut) const;
 
 	bool m_Started = false;
-	std::mt19937_64 m_InputOrder;
+	std::mt19937_64 m_Random;
+	std::vector<int> m_vSlots; // the place of each player in the order of the server
 	std::vector<int> m_vInputOrder;
 	int m_aFireCount[ARENA_MAX_PLAYERS] = {0};
 	bool m_aWatching[128] = {false};

@@ -48,10 +48,14 @@ static void ShowOnlyWarnings()
 CArenaAccess::CArenaAccess(const CServerSettings &Settings) :
 	m_Settings(Settings),
 	m_pKernel(IKernel::Create()),
-	m_InputOrder(Settings.m_Seed),
-	m_vInputOrder(Settings.m_NumPlayers)
+	m_Random(Settings.m_Seed),
+	m_vSlots(Settings.m_NumPlayers)
 {
-	std::iota(m_vInputOrder.begin(), m_vInputOrder.end(), 0);
+	// The server moves the players in a fixed order, which gives some of them
+	// an advantage. With random slots, it does not depend on the player index.
+	std::iota(m_vSlots.begin(), m_vSlots.end(), 0);
+	m_vInputOrder = m_vSlots;
+	std::shuffle(m_vSlots.begin(), m_vSlots.end(), m_Random);
 	ShowOnlyWarnings();
 	srand(Settings.m_Seed);
 
@@ -141,13 +145,15 @@ void CArenaAccess::StepOffline(const ArenaInput *pInputs)
 
 int CArenaAccess::ClientId(int Player) const
 {
-	return m_pServer->MaxClients() - 1 - Player;
+	return m_pServer->MaxClients() - 1 - m_vSlots[Player];
 }
 
 int CArenaAccess::PlayerIndex(int ClientId) const
 {
-	int Player = m_pServer->MaxClients() - 1 - ClientId;
-	return ClientId >= 0 && Player >= 0 && Player < m_Settings.m_NumPlayers ? Player : -1;
+	for(int i = 0; i < m_Settings.m_NumPlayers; i++)
+		if(this->ClientId(i) == ClientId)
+			return i;
+	return -1;
 }
 
 // Players take the first of equally good places, so the order decides how a match starts.
@@ -196,7 +202,7 @@ void CArenaAccess::ApplyInputs(const ArenaInput *pInputs)
 {
 	// A shot has its effect immediately, so the first of two players that shoot
 	// in the same tick wins. A random order gives all players the same chance.
-	std::shuffle(m_vInputOrder.begin(), m_vInputOrder.end(), m_InputOrder);
+	std::shuffle(m_vInputOrder.begin(), m_vInputOrder.end(), m_Random);
 	for(int i : m_vInputOrder)
 	{
 		int Id = ClientId(i);
@@ -221,15 +227,14 @@ void CArenaAccess::ApplyInputs(const ArenaInput *pInputs)
 			Input.m_TargetX = 1000;
 
 		// The low bit of the counter is the button. The hammer fires once per
-		// press, so a held button presses again on every tick.
+		// press, and the server ignores a held button after a spawn. Thus, a
+		// held button presses again on every tick.
 		int &Fire = m_aFireCount[i];
 		bool Pressed = !pChr || (In.fire && !pChr->m_FreezeTime);
 		if(!Pressed)
 			Fire += Fire & 1;
-		else if(!(Fire & 1))
-			Fire += 1;
-		else if(!pChr || pChr->GetActiveWeapon() == WEAPON_HAMMER)
-			Fire += 2;
+		else
+			Fire += (Fire & 1) ? 2 : 1;
 		Fire &= INPUT_STATE_MASK;
 		Input.m_Fire = Fire;
 
