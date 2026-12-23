@@ -15,7 +15,11 @@ def play(args):
     n, seed, seconds, trace, mixed, name, seat = args
     arena = Map(name)
     names = [
-        "gpt-6" if i == seat else "template" if mixed and (n == 2 or (i - seat) % n % 3 == 0) else "scripted"
+        "gpt-6-3-astra"
+        if i == seat
+        else "template"
+        if mixed and (n == 2 or (i - seat) % n % 3 == 0)
+        else "scripted"
         for i in range(n)
     ]
     bots = [

@@ -1,4 +1,4 @@
-# gpt-6 for solofng
+# gpt-6-3-astra for solofng
 
 This is a deterministic, hand-written agent. There is no training step or model file.
 
@@ -39,7 +39,7 @@ From the repository root, these commands run the two sets in the arena's Nix env
 nix develop
 for n in 2 4 8 16; do
   for seed in 101 201; do
-    players=(gpt-6)
+    players=(gpt-6-3-astra)
     for ((i=1; i<n; i++)); do
       if ((seed == 201 && (n == 2 || i % 3 == 0))); then
         players+=(template)
@@ -56,9 +56,9 @@ done
 For per-game results and movement diagnostics, `observe.py` runs the same lineups through `arena.solofng.match.Match` with one match per worker. Use it only with the bundled baselines, as it calls all agents in the same process.
 
 ```bash
-python -m agents.solofng.gpt-6.observe 2 4 8 16 --games 16 --seed 101 --jobs 6
-python -m agents.solofng.gpt-6.observe 2 4 8 16 --games 16 --seed 201 --mixed --jobs 6
-python -m agents.solofng.gpt-6.observe 16 --seed 114 --seat 3 --trace 30
+python -m agents.solofng.gpt-6-3-astra.observe 2 4 8 16 --games 16 --seed 101 --jobs 6
+python -m agents.solofng.gpt-6-3-astra.observe 2 4 8 16 --games 16 --seed 201 --mixed --jobs 6
+python -m agents.solofng.gpt-6-3-astra.observe 16 --seed 114 --seat 3 --trace 30
 ```
 
 Each summary row gives player count, seed, zero-based seat, place, score, kills, deaths, mean ms/tick, best opposing score and diagnostic counts. Trace positions are in tiles. `stall` counts the longest active interval within 96 units of a reference point. `lost_touch` counts changes of credit while an opponent is still frozen, including cases that never lead to a kill.
