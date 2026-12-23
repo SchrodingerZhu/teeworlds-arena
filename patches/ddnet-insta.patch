@@ -1,0 +1,122 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index bde1376..59e8413 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3263,6 +3263,20 @@ if(SERVER)
+       PROPERTY OUTPUT_NAME ${SERVER_EXECUTABLE}
+   )
+   target_link_libraries(game-server-without-main ${LIBS_SERVER})
++
++  # The full server without its entry point, for programs that supply their own.
++  add_library(game-server-library SHARED EXCLUDE_FROM_ALL
++    ${DEPS}
++    $<TARGET_OBJECTS:game-server-without-main>
++    $<TARGET_OBJECTS:engine-shared>
++    $<TARGET_OBJECTS:game-shared>
++    $<TARGET_OBJECTS:rust-bridge-shared>
++  )
++  set_property(TARGET game-server-library PROPERTY OUTPUT_NAME ddnet-insta-server)
++  target_link_libraries(game-server-library ${LIBS_SERVER})
++  list(APPEND TARGETS_OWN game-server-library)
++  list(APPEND TARGETS_LINK game-server-library)
++
+   list(APPEND TARGETS_OWN game-server-without-main)
+   list(APPEND TARGETS_LINK game-server-without-main)
+ 
+diff --git a/src/engine/server/server.cpp b/src/engine/server/server.cpp
+index 9663092..3ed51ec 100644
+--- a/src/engine/server/server.cpp
++++ b/src/engine/server/server.cpp
+@@ -3609,6 +3609,11 @@ int CServer::Run()
+ 			{
+ 				GameServer()->OnPreTickTeehistorian();
+ 				UpdateDebugDummies(false);
++				if(m_pfnBeforeTick && !m_pfnBeforeTick(m_pBeforeTickUser))
++				{
++					m_RunServer = STOPPING;
++					break;
++				}
+ 
+ 				const CClient::CInput *apInput[MAX_CLIENTS] = {};
+ 				for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+diff --git a/src/engine/server/server.h b/src/engine/server/server.h
+index 6d14450..2a34908 100644
+--- a/src/engine/server/server.h
++++ b/src/engine/server/server.h
+@@ -89,7 +89,13 @@ class CServer : public IServer
+ 
+ 	int m_PreviousDebugDummies = 0;
+ 
++	friend struct CArenaAccess;
++
+ public:
++	// The arena controls the debug dummies. The server stops when this returns false.
++	bool (*m_pfnBeforeTick)(void *pUser) = nullptr;
++	void *m_pBeforeTickUser = nullptr;
++
+ 	class IGameServer *GameServer() { return m_pGameServer; }
+ 	class CConfig *Config() { return m_pConfig; }
+ 	const CConfig *Config() const { return m_pConfig; }
+diff --git a/src/game/server/entities/character.h b/src/game/server/entities/character.h
+index 8544c24..ceabd31 100644
+--- a/src/game/server/entities/character.h
++++ b/src/game/server/entities/character.h
+@@ -35,6 +35,7 @@ class CCharacter : public CEntity
+ 	// need to use core
+ 	friend class CSaveTee;
+ 	friend class CSaveHotReloadTee;
++	friend struct CArenaAccess;
+ 
+ public:
+ 	CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput);
+diff --git a/src/game/server/gamecontext.h b/src/game/server/gamecontext.h
+index 282033f..4ab3bfd 100644
+--- a/src/game/server/gamecontext.h
++++ b/src/game/server/gamecontext.h
+@@ -130,6 +130,8 @@ private:
+ 
+ class CGameContext : public IGameServer
+ {
++	friend struct CArenaAccess;
++
+ 	// ddnet-insta
+ #define IN_CLASS_IGAMECONTEXT
+ #include <insta/includes/gamecontext.h>
+diff --git a/src/game/server/gamecontroller.h b/src/game/server/gamecontroller.h
+index e4706f7..f4c2834 100644
+--- a/src/game/server/gamecontroller.h
++++ b/src/game/server/gamecontroller.h
+@@ -33,6 +33,7 @@ class IGameController
+ #include <insta/includes/gamecontroller.h>
+ 
+ 	friend class CSaveTeam; // need access to GameServer() and Server()
++	friend struct CArenaAccess;
+ 
+ protected:
+ 	enum ESpawnType
+diff --git a/src/insta/server/entities/text/laser.cpp b/src/insta/server/entities/text/laser.cpp
+index 7559cd1..af2d21d 100644
+--- a/src/insta/server/entities/text/laser.cpp
++++ b/src/insta/server/entities/text/laser.cpp
+@@ -25,7 +25,7 @@ CLaserText::CLaserText(CGameWorld *pGameWorld, CClientMask Mask, vec2 Pos, int A
+ 
+ void CLaserText::Snap(int SnappingClient)
+ {
+-	if(!m_Mask.test(SnappingClient))
++	if(SnappingClient != SERVER_DEMO_CLIENT && !m_Mask.test(SnappingClient))
+ 		return;
+ 
+ 	for(const auto *pData : m_pData)
+diff --git a/src/insta/server/entities/text/projectile.cpp b/src/insta/server/entities/text/projectile.cpp
+index aa129f3..fd2cbc8 100644
+--- a/src/insta/server/entities/text/projectile.cpp
++++ b/src/insta/server/entities/text/projectile.cpp
+@@ -27,7 +27,7 @@ CProjectileText::CProjectileText(CGameWorld *pGameWorld, CClientMask Mask, vec2
+ 
+ void CProjectileText::Snap(int SnappingClient)
+ {
+-	if(!m_Mask.test(SnappingClient))
++	if(SnappingClient != SERVER_DEMO_CLIENT && !m_Mask.test(SnappingClient))
+ 		return;
+ 
+ 	int Idx = 0;

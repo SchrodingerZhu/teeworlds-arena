@@ -1,36 +1,35 @@
-"""Real-time matches on a network server that DDNet and Teeworlds clients can join."""
+"""Real-time matches on a network server that DDNet can join."""
 
 import ctypes
 import shutil
 import signal
 import subprocess
 import sys
-import time
+from collections.abc import Callable
 from pathlib import Path
 
-from . import native
-from .agent import AgentError, AgentProcess
+from .agent import AgentError, AgentGroup
 from .types import Input
 
 # Each server tick lasts 20 ms. An agent that is later keeps its last inputs.
 ANSWER_SECONDS = 0.012
 
 
+def strings(values: list[str]) -> ctypes.Array:
+    return (ctypes.c_char_p * len(values))(*(value.encode() for value in values))
+
+
 def run(
-    agents: tuple[Path, Path],
-    map_name: str,
-    team_size: int,
-    minutes: int,
-    port: int,
+    group: AgentGroup,
+    num_players: int,
+    address: str,
     run_dir: Path,
-    record: bool,
     watch: bool,
-    seed: int,
+    serve: Callable[[Callable], int],
 ) -> int:
-    (run_dir / "demos" / "auto").mkdir(parents=True, exist_ok=True)
-    processes = [AgentProcess(path, team, team_size, map_name, seed) for team, path in enumerate(agents)]
-    size = ctypes.sizeof(Input) * team_size
-    address = f"tw-0.7+udp://127.0.0.1:{port}"
+    """Calls `serve` with a function that the server must call before each tick."""
+    # The Teeworlds server records in the first folder, and the DDNet server in the second.
+    (run_dir / "demos" / "auto" / "server").mkdir(parents=True, exist_ok=True)
     viewer = None
     failure = None
     stopped = False
@@ -41,16 +40,9 @@ def run(
             return 0
         # An exception cannot pass through the server, so it is kept for the caller.
         try:
-            if state.contents.paused:
-                return 1
-            deadline = time.monotonic() + ANSWER_SECONDS
-            for process in processes:
-                if not process.waiting:
-                    process.send(state.contents)
-            for team, process in enumerate(processes):
-                reply = process.receive(max(0.0, deadline - time.monotonic()))
-                if reply is not None:
-                    ctypes.memmove(ctypes.addressof(inputs.contents) + team * size, reply, size)
+            if not state.contents.paused:
+                array = ctypes.cast(inputs, ctypes.POINTER(Input * num_players)).contents
+                group.play_live_turn(state.contents, array, ANSWER_SECONDS)
             return 1
         except Exception as error:
             failure = error
@@ -60,9 +52,10 @@ def run(
         nonlocal stopped
         stopped = True
 
+    group.wait_until_ready()
+    if group.errors:
+        raise AgentError("; ".join(group.errors.values()))
     try:
-        for process in processes:
-            process.wait_until_ready()
         if watch:
             viewer = _start_viewer(address)
         print(f"Connect with DDNet: DDNet 'connect {address}'", flush=True)
@@ -70,32 +63,14 @@ def run(
         # An exception raised here would be lost between two callbacks, so set a flag.
         for number in (signal.SIGINT, signal.SIGTERM):
             signal.signal(number, stop)
-
-        labels = [f"{path.name[:13]} {i + 1}" for path in agents for i in range(team_size)]
-        clans = [path.name[:11] for path in agents for _ in range(team_size)]
-        strings = ctypes.c_char_p * len(labels)
-        status = native.library().arena_live_run(
-            native.data_dir().encode(),
-            str(run_dir.resolve()).encode(),
-            map_name.encode(),
-            team_size,
-            port,
-            minutes,
-            strings(*(s.encode() for s in labels)),
-            strings(*(s.encode() for s in clans)),
-            record,
-            native.TICK_CALLBACK(before_tick),
-            None,
-        )
+        status = serve(before_tick)
     finally:
-        for process in processes:
-            process.close()
         if viewer:
             viewer.terminate()
     if failure:
         raise failure
     if status != 0:
-        raise AgentError(f"the server did not start; is port {port} in use?")
+        raise AgentError("the server did not start; is the port in use?")
     return 0
 
 
