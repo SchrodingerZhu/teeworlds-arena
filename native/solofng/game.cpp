@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <string>
 
@@ -46,8 +47,11 @@ static void ShowOnlyWarnings()
 
 CArenaAccess::CArenaAccess(const CServerSettings &Settings) :
 	m_Settings(Settings),
-	m_pKernel(IKernel::Create())
+	m_pKernel(IKernel::Create()),
+	m_InputOrder(Settings.m_Seed),
+	m_vInputOrder(Settings.m_NumPlayers)
 {
+	std::iota(m_vInputOrder.begin(), m_vInputOrder.end(), 0);
 	ShowOnlyWarnings();
 	srand(Settings.m_Seed);
 
@@ -128,8 +132,6 @@ void CArenaAccess::StepOffline(const ArenaInput *pInputs)
 	m_pServer->UpdateDebugDummies(false);
 	ConnectPlayers();
 	ApplyInputs(pInputs);
-	for(int i = 0; i < m_Settings.m_NumPlayers; i++)
-		m_pGame->OnClientPredictedEarlyInput(ClientId(i), m_pServer->m_aClients[ClientId(i)].m_LatestInput.m_aData);
 	m_pServer->m_CurrentGameTick++;
 	for(int i = 0; i < m_Settings.m_NumPlayers; i++)
 		m_pGame->OnClientPredictedInput(ClientId(i), m_pServer->m_aClients[ClientId(i)].m_LatestInput.m_aData);
@@ -192,7 +194,10 @@ void CArenaAccess::WelcomeSpectators()
 
 void CArenaAccess::ApplyInputs(const ArenaInput *pInputs)
 {
-	for(int i = 0; i < m_Settings.m_NumPlayers; i++)
+	// A shot has its effect immediately, so the first of two players that shoot
+	// in the same tick wins. A random order gives all players the same chance.
+	std::shuffle(m_vInputOrder.begin(), m_vInputOrder.end(), m_InputOrder);
+	for(int i : m_vInputOrder)
 	{
 		int Id = ClientId(i);
 		const ArenaInput &In = pInputs[i];
@@ -235,6 +240,8 @@ void CArenaAccess::ApplyInputs(const ArenaInput *pInputs)
 		Client.m_aInputs[0] = Client.m_LatestInput;
 		Client.m_CurrentInput = 0;
 		m_pGame->OnClientDirectInput(Id, &Input);
+		// This fires the weapon. The live server repeats the call in its own order, which then has no effect.
+		m_pGame->OnClientPredictedEarlyInput(Id, &Input);
 	}
 }
 

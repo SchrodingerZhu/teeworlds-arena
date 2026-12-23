@@ -3,6 +3,8 @@
 #include "arena.h"
 
 #include <memory>
+#include <random>
+#include <vector>
 
 class CCharacter;
 class CGameContext;
@@ -52,6 +54,8 @@ private:
 	void ReadPlayer(int Player, ArenaPlayer *pOut) const;
 
 	bool m_Started = false;
+	std::mt19937_64 m_InputOrder;
+	std::vector<int> m_vInputOrder;
 	int m_aFireCount[ARENA_MAX_PLAYERS] = {0};
 	bool m_aWatching[128] = {false};
 };

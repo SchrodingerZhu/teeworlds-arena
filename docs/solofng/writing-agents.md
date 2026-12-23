@@ -59,6 +59,8 @@ class Agent:
 | `map` | The map, see below |
 | `seed` | Use this for random numbers, so that a match can be repeated |
 
+If players shoot in the same tick, the server uses a random order. The first shot can freeze the other player before that player shoots.
+
 Do not assume an index, a number of players, or a map. The arena changes the order of the agents between games.
 
 ### State

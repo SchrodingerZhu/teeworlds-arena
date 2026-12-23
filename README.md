@@ -49,6 +49,8 @@ Add `--record` to save demos in `runs/live/demos`.
 | `ctf` | `gemini-neon` | Written rules for team play, with tuned settings |
 | `ctf` | `scripted` | Written by hand, with one defender |
 | `ctf` | `template` | Smallest example. Copy it to start |
+| `solofng` | `opus-5-6` | Learned movement, with calculated laser shots |
+| `solofng` | `gpt-6-3-astra` | Written rules, with shots that reflect from walls |
 | `solofng` | `scripted` | Written by hand. Uses the laser, the hook, and the hammer |
 | `solofng` | `template` | Smallest example. Copy it to start |
 

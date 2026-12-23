@@ -3,6 +3,7 @@
 import ctypes
 from ctypes import POINTER, c_char_p, c_int, c_uint64, c_void_p
 from functools import cache
+from pathlib import Path
 
 from .. import native
 from ..types import Input
@@ -25,6 +26,17 @@ _SIGNATURES = {
 
 def data_dir() -> str:
     return native.environment("ARENA_SOLOFNG_DATA")
+
+
+def server_data_dir() -> str:
+    """The data folder, after a check that the server can use it."""
+    path = Path(data_dir())
+    if path.name != "data" or not all((path / folder).is_dir() for folder in ("maps", "mapres")):
+        raise RuntimeError(
+            f"ARENA_SOLOFNG_DATA is {path}, but the server needs a folder with the name `data` "
+            "that contains the folders `maps` and `mapres`"
+        )
+    return str(path)
 
 
 @cache

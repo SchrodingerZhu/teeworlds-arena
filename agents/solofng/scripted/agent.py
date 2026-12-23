@@ -35,7 +35,7 @@ class Agent:
         self.spikes = np.stack([columns, rows], axis=1) * TILE + TILE / 2
         # A better tile seems nearer, so that a detour of 5 tiles for each point is worthwhile.
         points = np.array([SPIKE_POINTS[Tile(t)] for t in self.map.tiles[rows, columns]])
-        self.bonus = (points - points.min()) * 5
+        self.bonus = (points - min(SPIKE_POINTS.values())) * 5
         self.pit = self.find_pits()
 
     def find_pits(self) -> np.ndarray:
@@ -69,6 +69,8 @@ class Agent:
 
     def choose_victim(self, me, enemies):
         """The frozen player that is nearest, if there is time to reach it."""
+        if not len(self.spikes):
+            return None
         best, best_distance = None, math.inf
         for player in enemies:
             if player.frozen_ticks:

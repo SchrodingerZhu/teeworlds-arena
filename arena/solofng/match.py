@@ -22,7 +22,7 @@ class Match:
         self.state = State()
         self._run_dir = TemporaryDirectory(prefix="arena-")
         self._handle = self._lib.arena_match_create(
-            native.data_dir().encode(), self._run_dir.name.encode(), map.name.encode(), num_players, seed, ticks
+            native.server_data_dir().encode(), self._run_dir.name.encode(), map.name.encode(), num_players, seed, ticks
         )
         if not self._handle:
             self._run_dir.cleanup()
